@@ -1,0 +1,9 @@
+/target/
+.env
+.env.*
+*.pem
+*.key
+*.log
+/shrimp-spool/
+/config.local.*
+/probe-output*.json

@@ -1,0 +1,19 @@
+name: acceptance
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install repository Rust toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --locked
+      - run: cargo check --workspace --release --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: python3 scripts/check_repository.py
+      - run: node scripts/check_ui.mjs

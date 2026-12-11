@@ -1,0 +1,139 @@
+# Shrimp Memory for Meko
+
+**One Memory, Every Coding Agent**：把 Codex、Claude Code、Antigravity 的编码回合自动保存到 Meko，提炼为完整知识卡，再让任意编码 Agent 通过 **Meko 原生 MCP + 召回 Skill** 找到记忆并核实原始证据。适用于 ContextCon 赛道 1 的跨 Agent 交接演示。
+
+全新独立的 Rust 两包工作区：`members = ["bin", "server"]`。原始 Run、完整卡片、话题目录、加工计划和 checkpoint 全部持久化到 Meko；本地只保留 Hook 的待发送文件、确认标记与进程锁。没有本地数据库，没有对外自建 MCP Server。
+
+```mermaid
+flowchart LR
+  A[Codex / Claude Code / Antigravity Stop] --> B[bin: parse + durable outbox]
+  B -->|HTTP + optional INGEST_TOKEN| C[server /api/v1/prompt-runs]
+  C --> D[storage/meko: Streamable HTTP client]
+  D --> M[Meko native MCP]
+  M --> R[Conversations: original Runs + worker journal]
+  M --> K[Memories: complete cards + topic index]
+  R --> W[Distiller: select sources → create / merge / update / skip]
+  W --> D
+  K --> T[Topic Worker: classify + consolidate]
+  T --> D
+  U[Agent + shrimp-meko-recall skill] -->|direct native MCP| M
+  V[Read-only /ui] --> C
+```
+
+## 启动
+
+环境：Rust 1.97.0（仓库内固定）、Meko 用户 API Key、一个可写 datapack。完整提炼还需要 OpenAI 兼容 LLM。首次编译时间取决于机器；以下 30 秒启动步骤以已编译二进制和已准备好的凭据为前提。
+
+```bash
+cargo build --release --workspace
+# 输入真实值到终端环境；不要保存到仓库。
+read -rsp 'Meko API key: ' MEKO_API_KEY
+export MEKO_API_KEY
+read -rp 'Meko datapack ID: ' MEKO_DATAPACK_ID
+export MEKO_DATAPACK_ID
+export MEKO_MCP_URL=https://mcp.mekodata.ai/mcp
+export LLM_BACKEND=disabled
+./target/release/shrimp-memory-meko-server serve
+```
+
+打开 `http://127.0.0.1:8090/ui`。`disabled` 模式可采集并保留原文，**不生成假提炼结果、不消费未处理 Run**。启用提炼后重启服务，历史原文将被处理：
+
+```bash
+export LLM_BACKEND=openai
+read -rp 'Full chat-completions URL: ' LLM_URL
+export LLM_URL
+read -rp 'Model name: ' LLM_MODEL
+export LLM_MODEL
+read -rsp 'LLM API key: ' LLM_API_KEY
+export LLM_API_KEY
+./target/release/shrimp-memory-meko-server serve
+```
+
+`LLM_URL` 是完整 OpenAI 兼容 `/chat/completions` 地址。`vertex` 复用原仓的 Vertex **OpenAI 兼容接口 + x-goog-api-key** 方式；不是 Gemini `generateContent` 或 OAuth token 自动刷新器。`aiping` 使用 Bearer 并发送 `enable_thinking=false`。所有模型调用共享进程级 `LLM_RPM`（默认 30）与 `LLM_CONCURRENCY`（默认 2），包含重试。
+
+## Hook 接入
+
+将编译后的 `shrimp-memory-meko-bin` 放到 PATH，或在配置中使用其绝对路径。由启动 Agent 的环境提供：
+
+```bash
+export SHRIMP_SERVER_URL=http://127.0.0.1:8090
+export SHRIMP_PROJECT=demo
+# 可选：server 与 bin 使用同一个令牌；启用后 UI/API 读取也需该令牌。
+read -rsp 'Optional ingestion token: ' INGEST_TOKEN
+export INGEST_TOKEN
+```
+
+令牌由环境传入，配置文件里不写凭据。`bin` 只需要 HTTP 地址和可选的 `INGEST_TOKEN`，**不读取或持有 Meko Key**。为两个 Agent 指定同一个项目名，避免默认 `demo` 混入其他项目。服务端可通过 `MEKO_PROJECT_DATAPACKS='{"demo":"datapack-id"}'` 覆写项目映射；未列出的项目使用 `MEKO_DATAPACK_ID`。
+
+以下示例供用户合并到**项目级**配置。本项目不会修改全局配置，也不会自动安装 hooks。
+
+Codex `.codex/hooks.json`：
+
+```json
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"shrimp-memory-meko-bin codex-stop","timeout":30}]}]}}
+```
+
+Claude Code `.claude/settings.json`：
+
+```json
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"shrimp-memory-meko-bin claude-code-stop","timeout":30}]}]}}
+```
+
+Antigravity `.agents/hooks.json`：
+
+```json
+{"shrimp-meko-capture":{"Stop":[{"type":"command","command":"shrimp-memory-meko-bin antigravity-stop","timeout":30}]}}
+```
+
+配置位置和 Stop JSON 已对照 [Codex 官方 Hooks](https://learn.chatgpt.com/docs/hooks)、[Claude Code 官方 Hooks](https://code.claude.com/docs/en/hooks)、[Antigravity 官方 Hooks](https://antigravity.google/docs/hooks/)。客户端可能要求信任项目并重新加载 hooks；transcript 不是稳定跨版本接口，若格式变化应保留脱敏样本并增加回归测试。
+
+Codex 支持 `turn_id` 选轮、JSONL transcript、用户补充请求与 notify 形状输入；Stop 未给 transcript 时可只读查找会话文件。Antigravity 支持 flat/nested payload、优先完整 transcript、`fullyIdle=false` 等待后台工作的跳过逻辑。Claude 支持 Stop JSON、文本块与 transcript，忽略 tool-result/思考块及递归 Stop。采集只保留请求、可见回复、耗时与采集 metadata，不保存隐藏推理。无效或超大证据不伪造、不静默截断。
+
+队列默认 `$XDG_STATE_HOME/shrimp-memory-meko`，否则 `~/.local/state/shrimp-memory-meko`；可设置 `SHRIMP_SPOOL`。网络失败保留原文，下次 Hook 或显式 `shrimp-memory-meko-bin flush` 重试；不会在失败时标记成功。Stop 总是允许 Agent 正常结束，`flush` 则在失败时返回非零。多进程并发采集先落盘，抢不到发送锁时等待下一次 flush；没有常驻重试守护进程。
+
+## Meko 原生 MCP 与 Skill
+
+把 Agent 的 MCP 服务指向 `https://mcp.mekodata.ai/mcp`，使用官方 API Key/Bearer 或客户端支持的官方认证流程。手动 API Key 接入必须带 `Authorization: Bearer …` 和 `User-Agent: meko-mcp-installer/1.0`；真实值只放用户本地安全配置或环境引用。[官方连接说明](https://docs.mekodata.ai/use-meko/connect/)
+
+安装 [skills/shrimp-meko-recall/SKILL.md](skills/shrimp-meko-recall/SKILL.md)：Codex/Antigravity 可将该文件夹放入演示项目的 `.agents/skills/`；Claude Code 放入 `.claude/skills/`。通过客户端 Skill 管理界面确认已发现，并在新会话要求使用 `shrimp-meko-recall`。只复制技能，不复制任何凭据。不要把 server 的 HTTP 入口配置为 MCP。
+
+Agent 直接调用 `context_search`、`memory_get_all`、`memory_get_by_id`、`conversation_get` 等真实工具。Skill 识别 `[SHRIMP_CARD v1]` 和 `[SHRIMP_TOPIC_INDEX v1]`，读取完整卡片，按来源 writer 获取原文，再补查后续记录。Meko 自动提炼的未标记事实不会被 Worker 更新。
+
+统一写入者默认 `shrimp-collector`。**记忆跨 Agent 是同一个已认证用户的跨 Agent 命名空间读取；不同用户仅共享 datapack 不等于共享私人 memories。** 来源引用保留四元组 `conversation_id + message_id + writer_agent_id + run_id`，原文还保留真实 `source_client`。
+
+## 真实 Meko 验证
+
+先用专用演示 datapack 设置凭据，停止正在运行的同一服务进程，再执行：
+
+```bash
+cargo run --release -p shrimp-memory-meko-server -- probe-meko
+# 已编译也可以：
+./target/release/shrimp-memory-meko-server probe-meko
+```
+
+探针首先检查实际 `tools/list` schemas，然后验证 conversation 的创建、session/seed 去重、读取与列表 metadata，以及 memory add/update/get/get_all、context_search、跨 agent memory 读取和错误 writer 会话拒绝。它写入少量合成探针记录并返回 ID；不会删除用户资料。检索索引可能异步，成功调用不等于全文已可搜索。探针不是 Mock：没有真实凭据会明确失败。
+
+本次交付的自动化测试运行在严格 Mock Meko 与 Mock LLM 上；未提供真实 Meko 凭据，**不声称已完成真实租户实测**。接口依据、返回形状假设和待验证项见 [docs/meko-mapping.md](docs/meko-mapping.md)。
+
+## 运行与限制
+
+- `MEKO_TIMEOUT_SECONDS=30`，`WORKER_INTERVAL_SECONDS=60`，`DISTILL_WINDOW=12`，`DISTILL_OVERLAP=3`。上报成功立即唤醒 Worker；窗口中未选中且未明确 skip 的记录保留待处理。
+- `SHRIMP_LISTEN=127.0.0.1:8090`；非 loopback 监听必须配置 `INGEST_TOKEN`。对外部署需要 HTTPS 反向代理；HTTP 明文凭据仅允许 loopback。`/health` 是进程存活检查，Meko 兼容性用 probe 检查。
+- 两个 Worker 按项目串行，原文采集不等待 LLM。`SHRIMP_WORKER_LOCK` 默认在 `/tmp`，仅锁同一主机；**只支持一个写入进程，不支持多主机副本竞争写入**。Meko 接口无跨卡事务/CAS，本实现不宣称分布式 exactly-once。
+- 加工计划先入状态会话；卡片写入并读回成功后才提交 checkpoint。重启重放原计划，不再次调用模型产生另一份决策。processed 指纹为准，watermark 只作观测，晚到 Run 不会因时间早被漏掉。
+- `memory_add` 没有幂等键。写前查重并持久化尝试记录；超时后通过完整分页查找同一 card/batch，找到则恢复，仍不确定则暂停该批次，不盲目重复 add。进程恰在写入前退出也可能进入该保守状态；按映射文档人工核实，服务不会自动删除或绕过尝试记录。
+- 完整分页需要较新 Meko；没有 `total`/`total_pages` 时拒绝声称完整。列表并发变化可能导致本轮延期。单个原始请求+回复上限 1 MB，卡片正文上限 9000 Unicode 字符。大规模项目需进一步分片和容量评估。
+
+手工维护命令（同一时刻停止常驻 Worker）：`distill-once`、`topics`、`topics --all`。UI 提供 Topic → 完整卡片 → 原始 Run 的只读查看，无前端构建步骤，无修改记忆按钮。
+
+## 验证与演示
+
+```bash
+cargo test --workspace
+cargo check --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
+python3 scripts/check_repository.py
+node scripts/check_ui.mjs
+```
+
+[演示脚本与量化对照模板](docs/hackathon-demo.md) · [移植说明](docs/porting.md) · [验收记录](docs/acceptance.md)

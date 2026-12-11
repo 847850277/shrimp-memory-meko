@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shrimp Memory · Meko</title>
+<style>body{margin:0;background:#101722;color:#e4eaf3;font:16px/1.6 system-ui}header,main{max-width:1100px;margin:auto;padding:24px}header{border-bottom:1px solid #304054}h1{margin:0;color:#ffb39c}input,select,button{font:inherit;padding:8px;border-radius:6px;background:#202d40;color:inherit;border:1px solid #4d6688}button{cursor:pointer}details{border:1px solid #304054;border-radius:8px;margin:12px 0;padding:12px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#172233;padding:14px;border-radius:5px}.meta{color:#91abc9;font-size:13px}.error{color:#ffb39c}label{display:inline-block;margin:12px 12px 0 0}</style>
+<header><h1>🦐 Shrimp Memory</h1><div>One Memory, Every Coding Agent · Meko</div><label>访问令牌 <input id="token" type="password" autocomplete="off" placeholder="如服务端已启用"></label><button id="load">连接</button><label>项目 <select id="project"></select></label></header>
+<main><p id="status">连接后浏览话题、完整知识卡与原始证据。</p><div id="tree"></div></main>
+<script>
+const el = id => document.getElementById(id);
+function node(tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  return element;
+}
+async function api(path) {
+  const headers = {};
+  if (el('token').value) headers.Authorization = 'Bearer ' + el('token').value;
+  const response = await fetch(path, {headers});
+  if (!response.ok) throw new Error('请求失败：HTTP ' + response.status);
+  return response.json();
+}
+async function tree() {
+  el('tree').replaceChildren();
+  const project = el('project').value;
+  if (!project) { el('status').textContent = '尚无已采集项目。'; return; }
+  const data = await api('/api/v1/projects/' + encodeURIComponent(project) + '/tree');
+  el('status').textContent = data.topics.length ? '点击卡片来源查看原始 Run。' : '尚无知识卡；采集后等待提炼。';
+  for (const topic of data.topics) {
+    const section = node('section', '');
+    section.append(node('h2', topic.topic_title));
+    for (const card of topic.cards) {
+      const details = node('details', '');
+      details.append(node('summary', card.title));
+      const meta = node('p', 'Rev ' + card.rev + ' · ' + card.updated_at + ' · ' + card.card_id);
+      meta.className = 'meta';
+      details.append(meta, node('pre', card.body));
+      for (const source of card.sources) {
+        const button = node('button', '来源 ' + source.run_id.slice(0, 10));
+        button.onclick = async () => {
+          try {
+            const result = await api('/api/v1/projects/' + encodeURIComponent(project) + '/runs/' + encodeURIComponent(source.run_id));
+            const old = details.querySelector('.run');
+            if (old) old.remove();
+            const run = result.run;
+            const original = node('pre', run.source_client + ' · ' + run.captured_at + '\n\n请求\n' + run.request + '\n\n回复\n' + run.response);
+            original.className = 'run';
+            details.append(original);
+          } catch (error) { el('status').textContent = error.message; }
+        };
+        details.append(button);
+      }
+      section.append(details);
+    }
+    el('tree').append(section);
+  }
+}
+async function connect() {
+  try {
+    const data = await api('/api/v1/projects');
+    el('project').replaceChildren();
+    for (const project of data.projects) {
+      const option = node('option', project);
+      option.value = project;
+      el('project').append(option);
+    }
+    await tree();
+  } catch (error) { el('status').textContent = error.message; }
+}
+el('load').onclick = connect;
+el('project').onchange = () => tree().catch(error => el('status').textContent = error.message);
+connect();
+</script></html>
