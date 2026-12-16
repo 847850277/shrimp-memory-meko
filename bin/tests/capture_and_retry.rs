@@ -123,8 +123,13 @@ fn hook_cli_failure_never_blocks_agent_completion() {
         ("antigravity-stop", json!({"decision":"allow"})),
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_shrimp-memory-meko-bin"))
-            .args(["--spool", temp.path().to_str().unwrap(), command])
+        let mut child = Command::new(env!("CARGO_BIN_EXE_meko-bin"))
+            .args([
+                "--no-config",
+                "--spool",
+                temp.path().to_str().unwrap(),
+                command,
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -246,5 +251,141 @@ fn duplicate_codex_wire_records_do_not_duplicate_steering_or_reset_start() {
             "demo"
         )
         .is_err()
+    );
+}
+
+#[test]
+fn isolated_seed_without_home_does_not_fall_back_to_installed_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_meko-bin"))
+        .env_clear()
+        .env("SHRIMP_PROJECT", "harbor-checkout")
+        .env("SHRIMP_SPOOL", temp.path())
+        .args(["--no-config", "context"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        json!({"project":"harbor-checkout","datapack_id":null})
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_hook_pins_destination_groups_git_subdirs_and_records_only_receipt_ids() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("example");
+    let nested = root.join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let outbox = temp.path().join("outbox");
+    let config = temp.path().join("client");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "t".repeat(40);
+    std::fs::write(&config,format!("SHRIMP_SERVER_URL=http://{addr}/meko\nINGEST_TOKEN={token}\nMEKO_DATAPACK_ID=isolated\nSHRIMP_PROJECT=auto\nSHRIMP_SPOOL={}\n",outbox.display())).unwrap();
+    let exec = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_meko-bin"));
+        cmd.env_clear()
+            .env("SHRIMP_SERVER_URL", "http://127.0.0.1:1")
+            .env("SHRIMP_PROJECT", "wrong-project")
+            .env("INGEST_TOKEN", "incorrect")
+            .arg("--config")
+            .arg(&config);
+        cmd
+    };
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!exec().arg("context").output().unwrap().status.success());
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let result = exec().current_dir(&root).arg("context").output().unwrap();
+    let ctx: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let project = ctx["project"].as_str().unwrap();
+    assert!(project.starts_with("example-"));
+    assert_eq!(ctx, json!({"project":project,"datapack_id":"isolated"}));
+    let payload = json!({"session_id":"s","turn_id":"1","cwd":nested,"request":"Private question","last_assistant_message":"Private answer"});
+    let mut child = exec()
+        .args(["--background", "codex-stop"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    // The HTTP listener cannot reply until after the hook has exited.
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        json!({"continue":true})
+    );
+    let expected = capture("codex", &payload, None, project).unwrap().unwrap();
+    let receipt = outbox.join(format!("{}.done", expected.run_id));
+    assert!(receipt.with_extension("json").is_file());
+    let app=Router::new().route("/meko/api/v1/prompt-runs",post(move |headers: axum::http::HeaderMap,Json(run):Json<serde_json::Value>| {
+        let token=token.clone();
+        async move{
+            assert_eq!(headers["authorization"],format!("Bearer {token}"));
+            Json(json!({"run_id":run["run_id"],"conversation_id":"c","writer_agent_id":"w","message_id":"m","debug":"Private answer"}))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !receipt.exists() || receipt.with_extension("json").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(receipt).unwrap()).unwrap(),
+        json!({"http_status":200,"run_id":expected.run_id,"conversation_id":"c","writer_agent_id":"w","message_id":"m"})
+    );
+    server.abort();
+}
+
+#[test]
+fn codex_completed_user_messages_exclude_injected_context_and_preserve_legacy_prompts() {
+    let p = json!({"session_id":"synthetic","turn_id":"t","last_assistant_message":"Checked"});
+    let mut lines = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<environment_context>machine details</environment_context>"},
+            {"type":"input_text","text":"# AGENTS.md instructions for fixture\n<INSTRUCTIONS>internal</INSTRUCTIONS>"},
+            {"type":"input_text","text":"Please explain AGENTS.md."}
+        ]}}),
+        json!({"type":"turn_context","payload":{"turn_id":"t"}}),
+    ];
+    let parse = |rows: &[serde_json::Value]| {
+        let transcript = rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        capture("codex", &p, Some(&transcript), "demo")
+            .unwrap()
+            .unwrap()
+            .request
+    };
+    assert_eq!(parse(&lines), "Please explain AGENTS.md.");
+    lines.push(json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic host context"}]}}));
+    for msg in ["Please explain AGENTS.md.", "Include the tests."] {
+        lines.push(json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t","item":{"type":"UserMessage","content":[{"type":"text","text":msg}]}}}));
+    }
+    assert_eq!(
+        parse(&lines),
+        "Please explain AGENTS.md.\n\nInclude the tests."
     );
 }

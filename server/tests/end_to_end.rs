@@ -414,7 +414,7 @@ async fn ingestion_wakes_background_workers_without_waiting_for_poll() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 202);
+    assert_eq!(response.status(), 200);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if mock.cards() == 1 {
@@ -445,7 +445,7 @@ async fn raw_ingestion_does_not_wait_for_distiller_project_lock() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 202);
+    assert_eq!(response.status(), 200);
     server.abort();
 }
 
@@ -692,4 +692,99 @@ async fn authenticated_collector_rejects_anonymous_ingestion_before_parsing() {
     assert_eq!(resp.status(), 401);
     assert!(mock.db.lock().unwrap().calls.is_empty());
     task.abort();
+}
+
+#[tokio::test]
+async fn split_ingestion_requires_distinct_scopes_and_only_promotes_allowlisted_copies() {
+    let mock = Mock::start().await;
+    let mut config = mock.config();
+    let private = "p".repeat(40);
+    let demo = "d".repeat(40);
+    config.ingest_token = Some(private.clone());
+    config.demo_project = Some("harbor-checkout".into());
+    config.auto_promote.insert("harbor-checkout".into());
+    assert!(config.validate().is_err());
+    config.demo_token = Some(demo.clone());
+    assert!(config.validate().is_err());
+    config
+        .projects
+        .insert("harbor-checkout".into(), config.datapack.clone());
+    assert!(config.validate().is_err());
+    config
+        .projects
+        .insert("harbor-checkout".into(), "reviewed".into());
+    config.validate().unwrap();
+    let mut unsafe_config = config.clone();
+    unsafe_config
+        .projects
+        .insert("alias".into(), "reviewed".into());
+    assert!(unsafe_config.validate().is_err());
+    unsafe_config = config.clone();
+    unsafe_config.demo_token = Some(private.clone());
+    assert!(unsafe_config.validate().is_err());
+    unsafe_config = config.clone();
+    unsafe_config.auto_promote.insert("*".into());
+    assert!(unsafe_config.validate().is_err());
+    let store = Arc::new(Store::new(config).unwrap());
+    let engine = Arc::new(Engine::new(store.clone()).unwrap());
+    let (url, server) = start_api(engine.clone()).await;
+    let http = reqwest::Client::new();
+    let post = |token: &str, project: &str| {
+        http.post(format!("{url}/api/v1/prompt-runs"))
+            .bearer_auth(token)
+            .json(&raw(project, 1))
+    };
+    for (token, project, status) in [
+        ("invalid", "private", 401),
+        (&private, "harbor-checkout", 403),
+        (&demo, "private", 403),
+    ] {
+        assert_eq!(post(token, project).send().await.unwrap().status(), status);
+    }
+    assert_eq!(
+        http.get(format!("{url}/api/v1/projects"))
+            .bearer_auth(&demo)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert!(mock.db.lock().unwrap().calls.is_empty());
+    for (token, project) in [(&private, "private"), (&demo, "harbor-checkout")] {
+        assert_eq!(post(token, project).send().await.unwrap().status(), 200);
+    }
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(engine.run_workers(rx));
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if mock.count("memory_promote") == 1
+                && mock.cards() == 2
+                && store
+                    .cards("private")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|c| !c.card.topic_key.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+    assert_eq!(mock.count("memory_promote"), 1);
+    assert_eq!(store.cards("harbor-checkout").await.unwrap().len(), 1);
+    assert_eq!(store.cards("private").await.unwrap().len(), 1);
+    assert!(store.promoted("private").await.unwrap().is_empty());
+    let published = store.promoted("harbor-checkout").await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(
+        Card::decode(&published[0].text).unwrap().project,
+        "harbor-checkout"
+    );
+    server.abort();
 }

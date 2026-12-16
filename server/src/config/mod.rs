@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, env, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    time::Duration,
+};
 
 #[derive(Clone)]
 pub struct Config {
@@ -9,6 +13,9 @@ pub struct Config {
     pub projects: BTreeMap<String, String>,
     pub writer: String,
     pub ingest_token: Option<String>,
+    pub demo_project: Option<String>,
+    pub demo_token: Option<String>,
+    pub auto_promote: BTreeSet<String>,
     pub listen: String,
     pub timeout: Duration,
     pub retry_base: Duration,
@@ -44,6 +51,10 @@ impl Config {
                 .context("invalid MEKO_PROJECT_DATAPACKS")?,
             writer: var("MEKO_WRITER_AGENT_ID", "shrimp-collector"),
             ingest_token: env::var("INGEST_TOKEN").ok().filter(|s| !s.is_empty()),
+            demo_project: env::var("MEKO_DEMO_PROJECT").ok(),
+            demo_token: env::var("DEMO_INGEST_TOKEN").ok(),
+            auto_promote: serde_json::from_str(&var("MEKO_AUTO_PROMOTE_PROJECTS", "[]"))
+                .context("invalid promotion allowlist")?,
             listen: var("SHRIMP_LISTEN", "127.0.0.1:8090"),
             timeout: Duration::from_secs(number("MEKO_TIMEOUT_SECONDS", "30")?),
             retry_base: Duration::from_millis(250),
@@ -88,6 +99,40 @@ impl Config {
             validate_url(&self.llm.url)?;
             ensure!(!self.llm.model.is_empty(), "LLM_MODEL is required");
         }
+        ensure!(
+            self.projects
+                .iter()
+                .all(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()),
+            "empty datapack mapping"
+        );
+        ensure!(
+            self.demo_project.is_some() == self.demo_token.is_some(),
+            "demo routing requires both project and separate token"
+        );
+        if let (Some(project), Some(token)) = (&self.demo_project, &self.demo_token) {
+            ensure!(
+                self.ingest_token
+                    .as_ref()
+                    .is_some_and(|t| t.len() >= 32 && t != token)
+                    && token.len() >= 32,
+                "separate private and demo tokens of at least 32 bytes required"
+            );
+            let pack = self
+                .projects
+                .get(project)
+                .context("explicit demo mapping required")?;
+            ensure!(
+                pack != &self.datapack
+                    && self.projects.values().filter(|v| *v == pack).count() == 1,
+                "demo datapack must be isolated"
+            );
+        }
+        ensure!(
+            self.auto_promote
+                .iter()
+                .all(|p| !p.trim().is_empty() && !p.contains('*')),
+            "only explicit projects can be promoted"
+        );
         validate_url(&self.meko_url)?;
         let listen: std::net::SocketAddr = self.listen.parse().context("invalid SHRIMP_LISTEN")?;
         ensure!(

@@ -43,6 +43,47 @@ fn text(v: &Value) -> String {
         })
         .unwrap_or_default()
 }
+// Codex can serialize runtime context as user-role text before the actual message.
+// Prefer its completed UserMessage records. For older transcripts filter each
+// block separately, so a prompt next to repository instructions is retained.
+fn codex_user_text(v: &Value) -> String {
+    fn injected(s: &str) -> bool {
+        let s = s.trim_start();
+        if let Some((heading, body)) = s.split_once('\n')
+            && (heading.trim_end() == "# AGENTS.md instructions"
+                || heading.starts_with("# AGENTS.md instructions for "))
+            && body.trim_start().starts_with("<INSTRUCTIONS>")
+        {
+            return true;
+        }
+        [
+            "<app-context>",
+            "<apps_instructions>",
+            "<collaboration_mode>",
+            "<environment_context>",
+            "<model_switch>",
+            "<permissions instructions>",
+            "<plugins_instructions>",
+            "<recommended_plugins>",
+            "<skills_instructions>",
+            "<subagent_notification>",
+            "<turn_aborted>",
+        ]
+        .iter()
+        .any(|prefix| s.starts_with(prefix))
+    }
+    if let Some(s) = v.as_str() {
+        return if injected(s) { String::new() } else { s.into() };
+    }
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| matches!(block["type"].as_str(), Some("text" | "input_text" | "Text")))
+        .filter_map(|block| block["text"].as_str())
+        .filter(|s| !injected(s))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn clean_user(s: String) -> String {
     let s = s.trim();
     if let Some(s) = s.strip_prefix("<USER_REQUEST>") {
@@ -98,6 +139,14 @@ fn parse_transcript(client: &str, content: &str, target: Option<&str>) -> Result
         "requested Codex turn not present; refusing unrelated evidence"
     );
     let mut active = !scoped;
+    let completed_user = scoped
+        && rows.iter().any(|row| {
+            let p = &row["payload"];
+            p["turn_id"].as_str() == target
+                && p["type"] == "item_completed"
+                && p["item"]["type"] == "UserMessage"
+                && !codex_user_text(&p["item"]["content"]).trim().is_empty()
+        });
     let mut turn = Turn::default();
     let mut last_request = String::new();
     for (index, row) in rows.iter().enumerate() {
@@ -119,7 +168,20 @@ fn parse_transcript(client: &str, content: &str, target: Option<&str>) -> Result
             .as_str()
             .or_else(|| row["message"]["role"].as_str())
             .unwrap_or("");
-        let request = if client == "antigravity"
+        let request = if client == "codex" && completed_user {
+            if event == "item_completed"
+                && p["item"]["type"] == "UserMessage"
+                && p["turn_id"].as_str() == target
+            {
+                codex_user_text(&p["item"]["content"])
+            } else {
+                String::new()
+            }
+        } else if client == "codex" && event == "user_message" {
+            codex_user_text(&p["message"])
+        } else if client == "codex" && role == "user" {
+            codex_user_text(&p["content"])
+        } else if client == "antigravity"
             && (kind == "USER_INPUT" || row["source"] == "USER_EXPLICIT")
         {
             clean_user(text(&row["content"]))

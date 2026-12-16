@@ -1,7 +1,7 @@
 pub mod showcase;
 use crate::{domain::PromptRun, service::Engine, web};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, State},
     http::{Request, StatusCode},
@@ -28,32 +28,56 @@ impl IntoResponse for ApiError {
             .into_response()
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Private,
+    Demo,
+}
+
+fn token_matches(supplied: &str, expected: &str) -> bool {
+    !expected.is_empty()
+        && supplied.len() == expected.len()
+        && supplied
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |a, (x, y)| a | (x ^ y))
+            == 0
+}
 async fn authorize(
     State(engine): State<Arc<Engine>>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Some(token) = &engine.store.config.ingest_token {
-        let supplied = request
-            .headers()
-            .get("authorization")
-            .and_then(|s| s.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or("");
-        let different = supplied.len() != token.len()
-            || supplied
-                .bytes()
-                .zip(token.bytes())
-                .fold(0u8, |a, (x, y)| a | (x ^ y))
-                != 0;
-        if different {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error":"authentication required"})),
-            )
-                .into_response();
-        }
-    }
+    let config = &engine.store.config;
+    let supplied = request
+        .headers()
+        .get("authorization")
+        .and_then(|s| s.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let scope = if config
+        .ingest_token
+        .as_ref()
+        .is_none_or(|t| token_matches(supplied, t))
+    {
+        Scope::Private
+    } else if request.method() == axum::http::Method::POST
+        && request.uri().path() == "/api/v1/prompt-runs"
+        && config
+            .demo_token
+            .as_ref()
+            .is_some_and(|t| token_matches(supplied, t))
+    {
+        Scope::Demo
+    } else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer")],
+            Json(json!({"error":"authentication required"})),
+        )
+            .into_response();
+    };
+    request.extensions_mut().insert(scope);
     next.run(request).await
 }
 pub fn router(engine: Arc<Engine>) -> Router {
@@ -77,7 +101,19 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .layer(DefaultBodyLimit::max(2_000_000))
         .with_state(engine)
 }
-async fn ingest(State(engine): State<Arc<Engine>>, Json(run): Json<PromptRun>) -> Response {
+async fn ingest(
+    State(engine): State<Arc<Engine>>,
+    Extension(scope): Extension<Scope>,
+    Json(run): Json<PromptRun>,
+) -> Response {
+    let demo = engine.store.config.demo_project.as_deref() == Some(&run.project);
+    if (scope == Scope::Demo) != demo {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"project outside token scope"})),
+        )
+            .into_response();
+    }
     if run.validate().is_err() {
         return (
             StatusCode::BAD_REQUEST,
@@ -88,8 +124,9 @@ async fn ingest(State(engine): State<Arc<Engine>>, Json(run): Json<PromptRun>) -
     // Raw ingestion does not wait for an LLM batch; only the two workers share a project lock.
     match engine.store.ingest(&run).await {
         Ok(source) => {
-            engine.wake.notify_one();
-            (StatusCode::ACCEPTED,Json(json!({"run_id":run.run_id,"conversation_id":source.conversation_id,"message_id":source.message_id,"writer_agent_id":source.writer_agent_id}))).into_response()
+            engine.enqueue(&run.project, &run.run_id).await;
+            tracing::info!("Meko accepted an authenticated turn");
+            (StatusCode::OK,Json(json!({"run_id":run.run_id,"conversation_id":source.conversation_id,"message_id":source.message_id,"writer_agent_id":source.writer_agent_id}))).into_response()
         }
         Err(e) => ApiError(e).into_response(),
     }

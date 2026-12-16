@@ -15,5 +15,11 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo check --workspace --release --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install the release hook into a disposable directory
+        run: |
+          export MEKO_BIN_DIR="$RUNNER_TEMP/shrimp-hooks"
+          scripts/install-meko-bin.sh
+          "$MEKO_BIN_DIR/meko-bin" --version
+          "$MEKO_BIN_DIR/meko-bin" --no-config --project sample context
       - run: python3 scripts/check_repository.py
       - run: node scripts/check_ui.mjs

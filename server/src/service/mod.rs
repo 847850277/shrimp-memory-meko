@@ -15,7 +15,8 @@ use tokio::sync::{Mutex, Notify, watch};
 pub struct Engine {
     pub store: Arc<Store>,
     pub llm: Llm,
-    pub wake: Notify,
+    wake: Notify,
+    queue: Mutex<BTreeMap<String, BTreeSet<String>>>,
     locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 #[derive(Deserialize)]
@@ -58,6 +59,7 @@ impl Engine {
             llm: Llm::new(store.config.llm.clone())?,
             store,
             wake: Notify::new(),
+            queue: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(BTreeMap::new()),
         })
     }
@@ -244,26 +246,91 @@ impl Engine {
         }
         Ok(count)
     }
+    pub async fn enqueue(&self, project: &str, id: &str) {
+        self.queue
+            .lock()
+            .await
+            .entry(project.into())
+            .or_default()
+            .insert(id.into());
+        self.wake.notify_one();
+    }
+    async fn process(&self, project: &str, expected: &BTreeSet<String>) -> Result<()> {
+        let count = self.distill_project(project).await?;
+        if !self.llm.enabled() {
+            return Ok(());
+        }
+        let topics = self.topic_project(project, false).await?;
+        let mut promoted = 0;
+        if self.store.config.auto_promote.contains(project) {
+            let shared = self.store.promoted(project).await?;
+            for item in self.store.cards(project).await? {
+                let c = item.card;
+                let (_, text) = crate::storage::meko::publish::publication(&c)?;
+                if !shared.iter().any(|m| m.text == text) {
+                    self.store.publish(project, &c.card_id, c.rev).await?;
+                    promoted += 1;
+                }
+            }
+        }
+        if count + topics + promoted > 0 {
+            tracing::info!(
+                processed = count,
+                classified = topics,
+                promoted,
+                "Meko worker pass"
+            );
+        }
+        if !expected.is_empty() {
+            let state = self.store.state(project).await?;
+            ensure!(
+                expected.iter().all(|id| state.processed.contains_key(id)),
+                "new turn not yet visible or deferred"
+            );
+        }
+        Ok(())
+    }
     pub async fn run_workers(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(self.store.config.poll);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {_ = interval.tick()=>{},_ = self.wake.notified()=>{},r=shutdown.changed()=>{if r.is_err() || *shutdown.borrow(){break;}}}
-            match self.store.projects().await {
-                Ok(projects) => {
-                    for project in projects {
-                        if *shutdown.borrow() {
-                            return;
+            let scan = tokio::select! {
+                _=interval.tick()=>true,
+                _=self.wake.notified()=>false,
+                _=shutdown.changed()=>return,
+            };
+            let mut jobs = std::mem::take(&mut *self.queue.lock().await);
+            if scan {
+                match self.store.projects().await {
+                    Ok(projects) => {
+                        for project in projects {
+                            jobs.entry(project).or_default();
                         }
-                        if let Err(error) = self.distill_project(&project).await {
-                            tracing::warn!(%error,"distiller deferred; evidence retained");
-                            continue;
-                        }
-                        if let Err(error) = self.topic_project(&project, false).await {
-                            tracing::warn!(%error,"topic worker deferred");
+                    }
+                    Err(error) => tracing::warn!(%error,"project discovery deferred"),
+                }
+            }
+            // Meko accepts a turn before its trace is searchable. Retry the affected project
+            // only. A slow periodic scan recovers pending work across process restarts.
+            for (project, expected) in jobs {
+                if *shutdown.borrow() {
+                    return;
+                }
+                let retries = if expected.is_empty() { 0 } else { 3 };
+                for attempt in 0..=retries {
+                    if attempt > 0 {
+                        tokio::select! {
+                            _=tokio::time::sleep(self.store.config.retry_base*(16<<attempt))=>{},
+                            _=shutdown.changed()=>return,
+                        };
+                    }
+                    match self.process(&project, &expected).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            tracing::warn!(attempt,%error,"worker deferred; evidence retained")
                         }
                     }
                 }
-                Err(error) => tracing::warn!(%error,"project discovery failed"),
             }
         }
     }

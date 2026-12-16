@@ -9,6 +9,8 @@ Use the user's connected **Meko native MCP**. Shrimp's HTTP service is a collect
 
 ## Establish the boundary
 
+For an installed **meko-bin** workflow, run `meko-bin context` in the user's current project before any search. It prints only the derived project name and the dedicated private datapack ID. Use these exact values with the native `meko` server unless the user explicitly selected a different workspace. Do not read the collector environment file or print authentication headers. If the datapack is missing, resolve the intended scope before querying. Never fall back to the default datapack. Public Harbor Checkout uses a separate demo pack and its snapshot never includes daily sessions.
+
 Determine the intended project and datapack from the current task or project configuration. A project may override the default datapack. Never use another project's card just because keywords match. Keep all searches in the intended `datapack_id` and verify the `project` embedded in each card. Searches span clients for the authenticated Meko user. Owners and maintainers may see other members in default lists. Set `mine=true` for working cards and use a separate `promoted=true` listing for shared publications. Never include user attribution fields in your answer.
 
 Inspect available native tool schemas before first use. Verified names are `context_search`, `memory_search`, `memory_get_all`, `memory_get_by_id`, `conversation_list`, and `conversation_get`. There is no `memory_list`. Do not send the retired tool-level `scope` argument. Tool prefixes vary by client; choose the connected tool with the corresponding native name.

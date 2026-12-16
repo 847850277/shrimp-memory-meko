@@ -62,7 +62,7 @@ impl Delivery {
     fn pending(&self, id: &str) -> PathBuf {
         self.spool.join(format!("{id}.json"))
     }
-    pub async fn submit(&self, run: &PromptRun) -> Result<usize> {
+    pub fn enqueue(&self, run: &PromptRun) -> Result<bool> {
         ensure!(
             run.run_id.len() == 32 && run.run_id.chars().all(|c| c.is_ascii_hexdigit()),
             "invalid run id"
@@ -70,12 +70,24 @@ impl Delivery {
         self.prepare()?;
         if !self.spool.join(format!("{}.done", run.run_id)).exists() {
             atomic_write(&self.pending(&run.run_id), &serde_json::to_vec(run)?)?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+    pub async fn submit(&self, run: &PromptRun) -> Result<usize> {
+        self.enqueue(run)?;
         let _lock = self.lock()?;
         self.flush_locked().await
     }
     pub async fn flush(&self) -> Result<usize> {
-        let _lock = self.lock()?;
+        self.prepare()?;
+        let file = private_file(&self.spool.join(".lock"))?;
+        // Only explicit flushes and detached delivery processes wait on this lock.
+        let _lock = tokio::task::spawn_blocking(move || {
+            FileExt::lock_exclusive(&file)?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await??;
         self.flush_locked().await
     }
     async fn flush_locked(&self) -> Result<usize> {
@@ -103,7 +115,13 @@ impl Delivery {
         let mut delivered = 0;
         for path in pending {
             let run: PromptRun = serde_json::from_slice(&fs::read(&path)?)?;
-            let mut accepted = false;
+            ensure!(
+                run.run_id.len() == 32
+                    && run.run_id.bytes().all(|c| c.is_ascii_hexdigit())
+                    && path == self.pending(&run.run_id),
+                "invalid pending run"
+            );
+            let mut receipt = None;
             for attempt in 0..3 {
                 let mut request = http
                     .post(format!(
@@ -116,6 +134,7 @@ impl Delivery {
                 }
                 match request.send().await {
                     Ok(r) if r.status().is_success() => {
+                        let status = r.status().as_u16();
                         let ack: serde_json::Value = r
                             .json()
                             .await
@@ -125,7 +144,9 @@ impl Delivery {
                                 && ack["message_id"].as_str().is_some_and(|s| !s.is_empty()),
                             "ingestion acknowledgement mismatch"
                         );
-                        accepted = true;
+                        receipt = Some(
+                            serde_json::json!({"http_status":status,"run_id":run.run_id,"message_id":ack["message_id"],"conversation_id":ack["conversation_id"],"writer_agent_id":ack["writer_agent_id"]}),
+                        );
                         break;
                     }
                     Ok(r) if r.status().is_client_error() && r.status().as_u16() != 429 => {
@@ -141,11 +162,9 @@ impl Delivery {
                     }
                 }
             }
-            ensure!(
-                accepted,
-                "delivery unavailable; run remains queued (use flush)"
-            );
-            atomic_write(&path.with_extension("done"), b"acknowledged\n")?;
+            let receipt =
+                receipt.context("delivery unavailable; run remains queued (use flush)")?;
+            atomic_write(&path.with_extension("done"), &serde_json::to_vec(&receipt)?)?;
             fs::remove_file(path)?;
             delivered += 1;
         }

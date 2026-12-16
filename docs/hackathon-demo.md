@@ -11,6 +11,13 @@
 
 > Use shrimp-meko-recall on harbor-checkout. How should a new adapter cache prices across stores? Find the expiry boundary and the failure we already fixed. Cite the exact source turns and distinguish local checks from production verification.
 
+## Live Stop and native recall
+
+1. Use a fresh, synthetic workspace with the [private collector](deployment.md) and [installed meko-bin hook](../README.md#hook-接入). Make sure the CLI and the next reader are in the same working tree. Confirm the project locally with `meko-bin context`. Keep the datapack identifier off camera.
+2. In Codex choose a unique, harmless label. Ask it to record a decision for an example queue with a visibility timeout of 73 seconds, four attempts and a dead-letter queue on the fifth. Let the response finish normally. Stop enqueues the turn and returns before HTTPS delivery. A local receipt records HTTP 200 after Meko accepts the raw message.
+3. Give the background workers time to create the card and topic. In another session or client ask “Use shrimp-meko-recall to recover the queue decision for my label, verify the original turn and cite the run ID.” Supply only the label as a retrieval hint. Show the answer and matching source IDs. Keep other project data and MCP headers hidden.
+4. Compare the public Harbor Checkout tree before and after capture. It has two topics and three reviewed source turns. Anonymous requests to the private project return 404. Ingestion without credentials returns 401. This stage uses a separate private workspace. No automatic publication to the website occurs.
+
 ## Reproduce with a dedicated account workspace
 
 Requirements include Rust 1.97.0, Python 3.10+, a fresh dedicated Meko datapack and access to an OpenAI-compatible model. Use an owner or maintainer for explicit publication. Keep the same account across readers. Do not run the collector and maintenance commands concurrently.
@@ -33,7 +40,7 @@ kill -INT "$collector"
 wait "$collector"
 ```
 
-The script posts three synthetic Stop events via the real Hook binary. It isolates the outbox in a temporary directory. Allow for asynchronous conversation visibility. Observe the private UI at `http://127.0.0.1:8090/ui` while the collector runs. Use its own token locally only.
+The script posts three synthetic Stop events via `meko-bin --no-config`. It only accepts a loopback collector and bypasses installed client settings. It isolates the outbox in a temporary directory. Allow for asynchronous conversation visibility. Observe the private UI at `http://127.0.0.1:8090/ui` while the collector runs. Use its own token locally only.
 
 ```bash
 export LLM_BACKEND=openai

@@ -19,7 +19,7 @@ TURNS = [
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--bin', default='target/release/shrimp-memory-meko-bin')
+    parser.add_argument('--bin', default='target/release/meko-bin')
     parser.add_argument('--turn', choices=[t[0] for t in TURNS]+['all'], default='all')
     args = parser.parse_args()
     url = os.getenv('SHRIMP_SERVER_URL', 'http://127.0.0.1:8090')
@@ -34,9 +34,9 @@ def main():
                 continue
             event = dict(session_id='harbor-design-v1', turn_id=turn, request=request,
                          last_assistant_message=response)
-            subprocess.run([args.bin, 'codex-stop'], env=env, input=json.dumps(event),
+            subprocess.run([args.bin, '--no-config', 'codex-stop'], env=env, input=json.dumps(event),
                            text=True, check=True)
-            subprocess.run([args.bin, 'flush'], env=env, check=True)
+            subprocess.run([args.bin, '--no-config', 'flush'], env=env, check=True)
             print('Submitted',turn)
         if len(list(Path(temp).glob('*.done'))) != (len(TURNS) if args.turn=='all' else 1):
             raise SystemExit('Missing capture acknowledgements')

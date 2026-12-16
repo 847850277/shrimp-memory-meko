@@ -26,7 +26,7 @@
 | `memory_get_by_id` | `memory_id, conversation_id, agent_id, datapack_id` | 精确读回写入正文；Meko ID 不等同程序 card_id |
 | `context_search` | `query, conversation_id, agent_id, datapack_id, limit` | 探针与 Skill 开放式召回；检查分源状态 |
 | `memory_search` | `query, conversation_id, agent_id, limit, datapack_id` | context 搜索失败或遗漏时针对性确认；不是无结果就断言不存在 |
-| `memory_promote` | `conversation_id, memory_ids, agent_id, datapack_id` | 由维护者显式执行。提升后工作区内的待发布副本会被移走，原工作卡继续保留 |
+| `memory_promote` | `conversation_id, memory_ids, agent_id, datapack_id` | 由维护者显式执行或仅允许指定合成项目自动发布。提升后工作区内的待发布副本会被移走，原工作卡继续保留 |
 
 认证使用 `Authorization: Bearer <runtime value>`；Key 不放 URL。保留官方要求的 `User-Agent: meko-mcp-installer/1.0` 产品标识，附加本项目版本。`Accept` 同时包含 JSON 和 SSE。初始化协商协议版本，回传 `Mcp-Session-Id` 与协商后的 `MCP-Protocol-Version`。session 404 可重新 initialize；网络/5xx/429 有限退避，鉴权/参数/配额错误不当作空列表。JSON-RPC error、MCP isError、业务 error/detail 分层识别，错误日志不输出上游正文和凭据。
 
@@ -75,6 +75,8 @@
 
 ## 发布与一致性
 
-`publish PROJECT CARD_ID REV` 在单写锁内读取当前工作卡，拒绝未知 ID、其他项目、未归类或版本不符的卡。审核后复制完整 `[SHRIMP_CARD v1]`，增加由内容派生的 `publication_id`。副本使用独立 add 尝试记录，不进入 Distiller 的候选集合。`memory_promote` 是单向操作，只传这份副本的 Meko ID。重复发布先检查共享列表，回包不确定时按内容回查。工作卡以后可继续修订，旧共享版本代表历史，需显式审核并发布新版本。
+`publish PROJECT CARD_ID REV` 在单写锁内读取当前工作卡，拒绝未知 ID、其他项目、未归类或版本不符的卡。审核后复制完整 `[SHRIMP_CARD v1]`，增加由内容派生的 `publication_id`。副本使用独立 add 尝试记录，不进入 Distiller 的候选集合。`memory_promote` 是单向操作，只传这份副本的 Meko ID。重复发布先检查共享列表，回包不确定时按内容回查。工作卡以后可继续修订，旧共享版本代表历史。默认需显式审核并发布新版本。
+
+`MEKO_AUTO_PROMOTE_PROJECTS` 只匹配完整项目名，默认为空数组。仅对受控的合成项目开启。Topic Worker 成功后对比共享区已有内容，按同一逻辑提升独立副本。Meko 内的提升不会更新公网快照。日常工作卡可在同一私有账号下跨 Agent 召回，无需提升。
 
 `export-demo` 要求 Topic Index 的签名覆盖当前所有卡片，每张都有匹配的提升副本，且读取者能从两个搜索入口发现它。按卡片引用收集对应的原始回合。独立的 `showcase` 只读这份快照。网页显示导出时间，数据不会随访客请求刷新。
