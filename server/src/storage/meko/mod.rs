@@ -1,5 +1,6 @@
 pub mod client;
 pub mod probe;
+pub mod publish;
 use crate::{config::Config, domain::*};
 use anyhow::{Context, Result, ensure};
 use client::McpClient;
@@ -45,6 +46,7 @@ fn memory(v: &Value) -> Result<Memory> {
         text: v
             .get("memory")
             .or_else(|| v.get("text"))
+            .or_else(|| v.get("data"))
             .and_then(Value::as_str)
             .context("missing memory text")?
             .into(),
@@ -56,10 +58,26 @@ fn managed_identity(text: &str) -> Option<(String, String, String)> {
         .or_else(|| text.strip_prefix(INDEX_MARKER))?;
     let v: Value = serde_json::from_str(body).ok()?;
     Some((
-        v["card_id"].as_str()?.into(),
+        v.get("publication_id")
+            .unwrap_or(&v["card_id"])
+            .as_str()?
+            .into(),
         v["project"].as_str()?.into(),
         v["writer_agent_id"].as_str()?.into(),
     ))
+}
+// v3.2.4 lists the title and writer, but no metadata. Only consider our
+// own titles, then check the full run and project on the message itself.
+fn run_project(c: &Value, writer: &str) -> Option<String> {
+    if c["agent_id"] != writer {
+        return None;
+    }
+    if c["metadata"]["namespace"] == "shrimp-memory-meko" && c["metadata"]["kind"] == "runs" {
+        return c["metadata"]["project"].as_str().map(str::to_owned);
+    }
+    let (project, client) = c["title"].as_str()?.rsplit_once(" / ")?;
+    (!project.is_empty() && ["codex", "claude-code", "antigravity"].contains(&client))
+        .then(|| project.to_owned())
 }
 impl Store {
     pub fn new(config: Config) -> Result<Self> {
@@ -79,7 +97,7 @@ impl Store {
         title: &str,
         metadata: Value,
     ) -> Result<String> {
-        let v=self.client.call("conversation_create",json!({"agent_id":self.config.writer,"datapack_id":self.config.datapack_for(project),"session_id":session,"title":title,"metadata":metadata}),true).await?;
+        let v=self.client.call("conversation_create",json!({"agent_id":self.config.writer,"datapack_id":self.config.datapack_for(project),"session_id":session,"title":title,"metadata":metadata.to_string()}),true).await?;
         string_id(&v, &["conversation_id", "id"])
     }
     pub async fn state_conversation(&self, project: &str) -> Result<String> {
@@ -105,7 +123,7 @@ impl Store {
         args["input"] = format!("{RUN_MARKER}{}", serde_json::to_string(run)?).into();
         args["output"] = run.response.clone().into();
         args["seed"] = run.run_id.clone().into();
-        args["metadata"] = json!({"namespace":"shrimp-memory-meko","project":run.project,"run_id":run.run_id,"source_client":run.source_client,"duration_ms":run.duration_ms,"capture":run.metadata});
+        args["metadata"] = json!({"namespace":"shrimp-memory-meko","project":run.project,"run_id":run.run_id,"source_client":run.source_client,"duration_ms":run.duration_ms,"capture":run.metadata}).to_string().into();
         let v = self
             .client
             .call("conversation_add_message", args, true)
@@ -120,8 +138,8 @@ impl Store {
     pub async fn conversations_in(&self, datapack: &str) -> Result<Vec<Value>> {
         let mut all = Vec::new();
         let mut seen = BTreeSet::new();
-        for page in 0..10000 {
-            let result=self.client.call("conversation_list",json!({"datapack_id":datapack,"agent_id":self.config.writer,"limit":100,"offset":page*100}),true).await?;
+        for _ in 0..10000 {
+            let result=self.client.call("conversation_list",json!({"datapack_id":datapack,"agent_id":self.config.writer,"conversation_id":self.trace(datapack),"limit":100,"offset":all.len()}),true).await?;
             let batch = rows(&result, &["conversations", "results"])?;
             for v in batch {
                 let id = string_id(v, &["conversation_id", "id"])?;
@@ -131,7 +149,14 @@ impl Store {
                 );
                 all.push(v.clone());
             }
-            if batch.len() < 100 {
+            ensure!(
+                !batch.is_empty() || object(&result)["has_more"] != true,
+                "empty nonfinal conversation page"
+            );
+            if !object(&result)["has_more"]
+                .as_bool()
+                .unwrap_or(batch.len() == 100)
+            {
                 return Ok(all);
             }
         }
@@ -141,11 +166,10 @@ impl Store {
         let mut names: BTreeSet<String> = self.config.projects.keys().cloned().collect();
         for pack in self.config.datapacks() {
             for c in self.conversations_in(&pack).await? {
-                if c["metadata"]["namespace"] == "shrimp-memory-meko"
-                    && let Some(p) = c["metadata"]["project"].as_str()
-                    && self.config.datapack_for(p) == pack
+                if let Some(p) = run_project(&c, &self.config.writer)
+                    && self.config.datapack_for(&p) == pack
                 {
-                    names.insert(p.into());
+                    names.insert(p);
                 }
             }
         }
@@ -175,6 +199,9 @@ impl Store {
                 all.push(m.clone());
             }
             if batch.len() < 100 {
+                if let Some(n) = result["message_count"].as_u64() {
+                    ensure!(all.len() as u64 == n, "incomplete conversation readback");
+                }
                 return Ok(all);
             }
         }
@@ -186,10 +213,7 @@ impl Store {
             .conversations_in(self.config.datapack_for(project))
             .await?
         {
-            if c["metadata"]["namespace"] != "shrimp-memory-meko"
-                || c["metadata"]["kind"] != "runs"
-                || c["metadata"]["project"] != project
-            {
+            if run_project(&c, &self.config.writer).as_deref() != Some(project) {
                 continue;
             }
             let conversation = string_id(&c, &["conversation_id", "id"])?;
@@ -203,6 +227,10 @@ impl Store {
                     serde_json::from_str(body).context("malformed stored Shrimp run")?;
                 ensure!(run.project == project, "stored run project mismatch");
                 run.validate()?;
+                ensure!(
+                    m["output"] == run.response,
+                    "run output differs from recorded evidence"
+                );
                 let source = SourceRef {
                     conversation_id: conversation.clone(),
                     message_id: string_id(&m, &["message_id", "trace_id", "id"])?,
@@ -221,10 +249,21 @@ impl Store {
         });
         Ok(runs)
     }
-    async fn memory_scan(&self, project: &str) -> Result<Vec<Memory>> {
+    async fn memory_scan(
+        &self,
+        project: &str,
+        promoted: bool,
+        reader: &str,
+    ) -> Result<Vec<Memory>> {
         let mut all = BTreeMap::new();
         for page in 1..=10000 {
             let mut args = self.args(project, &self.trace(project));
+            args["agent_id"] = reader.into();
+            if promoted {
+                args["promoted"] = true.into();
+            } else {
+                args["mine"] = true.into();
+            }
             args["page"] = page.into();
             args["page_size"] = 100.into();
             let result = self.client.call("memory_get_all", args, true).await?;
@@ -233,7 +272,7 @@ impl Store {
                 .as_u64()
                 .context("Meko pagination required: upgrade deployment or run probe-meko")?;
             let total = result["total"].as_u64().context("missing memory total")?;
-            for v in rows(result, &["results", "memories"])? {
+            for v in rows(result, &["results", "memories", "promoted_memories"])? {
                 let m = memory(v)?;
                 all.insert(m.id.clone(), m);
             }
@@ -249,9 +288,13 @@ impl Store {
     }
     pub async fn memories(&self, project: &str) -> Result<Vec<Memory>> {
         // Automatic Meko extraction can change pages concurrently. Require two stable scans.
-        let mut previous = self.memory_scan(project).await?;
+        let mut previous = self
+            .memory_scan(project, false, &self.config.writer)
+            .await?;
         for _ in 0..3 {
-            let current = self.memory_scan(project).await?;
+            let current = self
+                .memory_scan(project, false, &self.config.writer)
+                .await?;
             if previous
                 .iter()
                 .map(|m| (&m.id, &m.text))
@@ -271,7 +314,10 @@ impl Store {
                 continue;
             }
             let card = Card::decode(&m.text)?;
-            if card.project != project || card.writer_agent_id != self.config.writer {
+            if card.project != project
+                || card.writer_agent_id != self.config.writer
+                || !managed_identity(&m.text).is_some_and(|(id, _, _)| id == card.card_id)
+            {
                 continue;
             }
             ensure!(
@@ -314,11 +360,31 @@ impl Store {
             "Shrimp worker state; operational bookkeeping, not project knowledge.".into();
         args["seed"] = key(&[project, &self.config.writer, seed]).into();
         args["metadata"] =
-            json!({"namespace":"shrimp-memory-meko","kind":"worker-state","project":project});
-        self.client
-            .call("conversation_add_message", args, true)
+            json!({"namespace":"shrimp-memory-meko","kind":"worker-state","project":project})
+                .to_string()
+                .into();
+        let result = self
+            .client
+            .call("conversation_add_message", args.clone(), true)
             .await?;
-        Ok(())
+        let id = string_id(&result, &["message_id", "id"])?;
+        // Acceptance is asynchronous. The next irreversible step requires a visible journal entry.
+        for i in 0..10 {
+            for m in self
+                .messages(project, &conversation, &self.config.writer)
+                .await?
+            {
+                if string_id(&m, &["message_id", "id"])? == id {
+                    ensure!(
+                        m["input"] == args["input"],
+                        "journal seed collision or changed event"
+                    );
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(self.config.retry_base * (1 << i.min(4))).await;
+        }
+        anyhow::bail!("journal acknowledgement not yet visible; checkpoint withheld")
     }
     async fn find_managed(&self, project: &str, card_id: &str) -> Result<Option<Memory>> {
         let hits: Vec<_> = self
@@ -372,7 +438,9 @@ impl Store {
             let mut args = self.args(project, &conversation);
             args["text"] = text.into();
             args["metadata"] =
-                json!({"namespace":"shrimp-memory-meko","card_id":card_id,"project":project});
+                json!({"namespace":"shrimp-memory-meko","card_id":card_id,"project":project})
+                    .to_string()
+                    .into();
             match self.client.call("memory_add", args, false).await {
                 Ok(result) => {
                     if let Ok(list) = rows(&result, &["results", "memories"])

@@ -41,7 +41,7 @@ fn valid_topic(key: &str, title: &str) -> bool {
         && !title.trim().is_empty()
         && title.chars().count() <= 255
 }
-fn signature(cards: &[StoredCard]) -> Result<String> {
+pub(crate) fn signature(cards: &[StoredCard]) -> Result<String> {
     let sorted: BTreeMap<_, _> = cards.iter().map(|c| (&c.card.card_id, &c.card)).collect();
     Ok(key(&[&serde_json::to_string(&sorted)?]))
 }
@@ -112,6 +112,7 @@ impl Engine {
                 c.card.topic_key = a.topic_key;
                 c.card.topic_title = a.topic_title;
             }
+            ensure!(seen == valid, "topic refinement omitted cards");
         }
         let consolidated: Topics = serde_json::from_value(
             self.llm
@@ -147,11 +148,22 @@ impl Engine {
         }
         ensure!(seen == valid, "topic consolidation omitted cards");
         let after = signature(&cards)?;
+        if before == after
+            && existing_index
+                .as_ref()
+                .is_some_and(|v| v["signature"] == after)
+        {
+            return Ok(0);
+        }
         let plan = BatchPlan {
             batch_id: key(&["topic-plan", project, &before, &after]),
             processed: BTreeMap::new(),
             writes: cards.iter().map(|c| c.card.clone()).collect(),
-            watermark: Utc::now(),
+            watermark: cards
+                .iter()
+                .map(|c| c.card.updated_at)
+                .max()
+                .expect("nonempty cards"),
         };
         self.store
             .state_event(

@@ -2,12 +2,11 @@ use super::{Store, rows, string_id};
 use crate::domain::key;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-pub async fn run(store: &Store) -> Result<Value> {
-    let tools = store.client.tools().await?;
+pub fn validate_tools(tools: &[Value]) -> Result<()> {
     let requirements = [
         (
             "conversation_create",
-            vec!["agent_id", "session_id", "datapack_id", "metadata"],
+            vec!["agent_id", "session_id", "datapack_id", "metadata", "title"],
         ),
         (
             "conversation_add_message",
@@ -17,6 +16,7 @@ pub async fn run(store: &Store) -> Result<Value> {
                 "output",
                 "agent_id",
                 "seed",
+                "metadata",
                 "datapack_id",
             ],
         ),
@@ -31,7 +31,16 @@ pub async fn run(store: &Store) -> Result<Value> {
                 "datapack_id",
             ],
         ),
-        ("conversation_list", vec!["datapack_id", "limit", "offset"]),
+        (
+            "conversation_list",
+            vec![
+                "datapack_id",
+                "conversation_id",
+                "agent_id",
+                "limit",
+                "offset",
+            ],
+        ),
         (
             "memory_add",
             vec![
@@ -60,6 +69,8 @@ pub async fn run(store: &Store) -> Result<Value> {
                 "datapack_id",
                 "page",
                 "page_size",
+                "mine",
+                "promoted",
             ],
         ),
         (
@@ -76,12 +87,46 @@ pub async fn run(store: &Store) -> Result<Value> {
                 "limit",
             ],
         ),
+        (
+            "memory_promote",
+            vec!["conversation_id", "memory_ids", "agent_id", "datapack_id"],
+        ),
+        (
+            "memory_search",
+            vec![
+                "conversation_id",
+                "query",
+                "limit",
+                "agent_id",
+                "datapack_id",
+            ],
+        ),
     ];
     for (name, fields) in requirements {
         let t = tools
             .iter()
             .find(|t| t["name"] == name)
             .ok_or_else(|| anyhow::anyhow!("deployment missing tool {name}"))?;
+        for required in t["inputSchema"]["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                fields.contains(&required.as_str().unwrap_or_default()),
+                "new required argument for {name}"
+            );
+        }
+        if fields.contains(&"metadata") {
+            let schema = &t["inputSchema"]["properties"]["metadata"];
+            ensure!(
+                schema["type"] == "string"
+                    || schema["anyOf"]
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(|t| t["type"] == "string")),
+                "unsupported metadata type for {name}"
+            );
+        }
         for field in fields {
             ensure!(
                 t["inputSchema"]["properties"].get(field).is_some(),
@@ -89,6 +134,11 @@ pub async fn run(store: &Store) -> Result<Value> {
             );
         }
     }
+    Ok(())
+}
+pub async fn run(store: &Store) -> Result<Value> {
+    let tools = store.client.tools().await?;
+    validate_tools(&tools)?;
     let project = "shrimp-probe";
     let seed = key(&[
         "probe",
@@ -131,21 +181,31 @@ pub async fn run(store: &Store) -> Result<Value> {
             == string_id(&second, &["message_id", "trace_id", "id"])?,
         "message seed dedup failed"
     );
-    let listed = store
-        .conversations_in(store.config.datapack_for(project))
-        .await?;
-    ensure!(
-        listed.iter().any(
-            |c| string_id(c, &["id", "conversation_id"]).is_ok_and(|id| id == conv)
-                && c["metadata"]["kind"] == "shrimp-probe"
-        ),
-        "conversation_list must preserve metadata for project discovery"
-    );
-    let messages = store.messages(project, &conv, &store.config.writer).await?;
-    ensure!(
-        messages.len() == 1,
-        "seed produced duplicate messages or message readback is delayed"
-    );
+    let mut visible = false;
+    for i in 0..10 {
+        let listed = store
+            .conversations_in(store.config.datapack_for(project))
+            .await?;
+        if listed.iter().any(|c| {
+            string_id(c, &["id", "conversation_id"]).is_ok_and(|id| id == conv)
+                && c["agent_id"] == store.config.writer
+        }) {
+            let messages = store.messages(project, &conv, &store.config.writer).await?;
+            if !messages.is_empty() {
+                ensure!(
+                    messages.len() == 1
+                        && string_id(&messages[0], &["message_id", "id"])?
+                            == string_id(&first, &["message_id", "id"])?
+                        && messages[0]["input"] == "Synthetic probe input",
+                    "seed dedup or message readback failed"
+                );
+                visible = true;
+                break;
+            }
+        }
+        tokio::time::sleep(store.config.retry_base * (1 << i.min(4))).await;
+    }
+    ensure!(visible, "conversation listing or messages still pending");
     let mut args = store.args(project, &conv);
     args["text"] = format!("[SHRIMP_PROBE v1] {seed}").into();
     let added = store.client.call("memory_add", args, false).await?;
@@ -186,14 +246,23 @@ pub async fn run(store: &Store) -> Result<Value> {
         "expected explicit agent_id_mismatch for conversation ownership probe"
     );
     let mut args = store.args(project, &conv);
+    args["agent_id"] = reader.into();
     args["query"] = seed.clone().into();
     args["limit"] = 5.into();
-    let search = store.client.call("context_search", args, true).await?;
+    let search = store
+        .client
+        .call("context_search", args.clone(), true)
+        .await?;
+    let matches = store.client.call("memory_search", args, true).await?;
+    ensure!(
+        matches["results"].is_array(),
+        "missing memory search results"
+    );
     ensure!(
         search.get("results").is_some(),
         "context_search response missing results"
     );
     Ok(
-        json!({"status":"passed","conversation_id":conv,"memory_id":id,"session_and_seed_dedup":true,"memory_add_update_get_all":true,"cross_agent_memory_read":memory_cross,"cross_agent_conversation_denied":denied,"context_search_completed":true,"search_visibility":"indexing may be asynchronous; inspect source statuses","cleanup":"Probe records retained; remove manually in Meko if desired"}),
+        json!({"status":"passed","tools":tools.len(),"memory_search_completed":true,"conversation_id":conv,"memory_id":id,"session_and_seed_dedup":true,"memory_add_update_get_all":true,"cross_agent_memory_read":memory_cross,"cross_agent_conversation_denied":denied,"context_search_completed":true,"search_visibility":"indexing may be asynchronous; inspect source statuses","cleanup":"Probe records retained; remove manually in Meko if desired"}),
     )
 }

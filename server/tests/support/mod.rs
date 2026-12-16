@@ -12,7 +12,7 @@ use shrimp_memory_meko_server::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 pub struct Db {
     pub conversations: BTreeMap<String, Value>,
     pub messages: BTreeMap<String, Vec<Value>>,
+    pub promoted: BTreeMap<String, Value>,
     pub memories: BTreeMap<String, Value>,
     pub calls: Vec<(String, Value)>,
     pub llm_calls: Vec<String>,
@@ -29,6 +30,7 @@ pub struct Db {
     pub decisions: VecDeque<String>,
     pub delay_add: bool,
     pub fail_commits: bool,
+    pub fail_promotion: bool,
     pub bad_extract: bool,
     pub bad_topics: bool,
     pub status_once: Option<u16>,
@@ -108,103 +110,31 @@ impl Mock {
             .count()
     }
 }
-pub fn schemas() -> BTreeMap<&'static str, Vec<&'static str>> {
-    BTreeMap::from([
-        (
-            "conversation_create",
-            vec![
-                "agent_id",
-                "session_id",
-                "datapack_id",
-                "title",
-                "run_id",
-                "metadata",
-            ],
-        ),
-        (
-            "conversation_add_message",
-            vec![
-                "conversation_id",
-                "input",
-                "output",
-                "agent_id",
-                "reasoning",
-                "plan",
-                "metadata",
-                "seed",
-                "datapack_id",
-            ],
-        ),
-        (
-            "conversation_get",
-            vec![
-                "conversation_id",
-                "agent_id",
-                "include_messages",
-                "limit",
-                "offset",
-                "datapack_id",
-            ],
-        ),
-        (
-            "conversation_list",
-            vec![
-                "datapack_id",
-                "conversation_id",
-                "agent_id",
-                "limit",
-                "offset",
-            ],
-        ),
-        (
-            "memory_get_all",
-            vec![
-                "conversation_id",
-                "agent_id",
-                "datapack_id",
-                "promoted",
-                "page",
-                "page_size",
-            ],
-        ),
-        (
-            "memory_get_by_id",
-            vec!["memory_id", "conversation_id", "agent_id", "datapack_id"],
-        ),
-        (
-            "memory_add",
-            vec![
-                "text",
-                "conversation_id",
-                "agent_id",
-                "run_id",
-                "metadata",
-                "messages",
-                "datapack_id",
-            ],
-        ),
-        (
-            "memory_update",
-            vec![
-                "memory_id",
-                "text",
-                "conversation_id",
-                "agent_id",
-                "datapack_id",
-            ],
-        ),
-        (
-            "context_search",
-            vec![
-                "query",
-                "conversation_id",
-                "agent_id",
-                "datapack_id",
-                "limit",
-                "force_source",
-            ],
-        ),
-    ])
+pub fn schemas() -> &'static Vec<Value> {
+    static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut catalog: Value =
+            serde_json::from_str(include_str!("../../../docs/meko-tools-v3.2.4.json")).unwrap();
+        assert_eq!(catalog["serverInfo"]["version"], "3.2.4");
+        catalog["tools"].as_array_mut().unwrap().drain(..).collect()
+    })
+}
+fn matches_type(v: &Value, spec: &Value) -> bool {
+    if let Some(types) = spec["anyOf"].as_array() {
+        return types.iter().any(|t| matches_type(v, t));
+    }
+    match spec["type"].as_str().unwrap() {
+        "string" => v.is_string(),
+        "boolean" => v.is_boolean(),
+        "integer" => v.is_i64() || v.is_u64(),
+        "null" => v.is_null(),
+        "number" => v.is_number(),
+        "object" => v.is_object(),
+        "array" => v
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| matches_type(item, &spec["items"]))),
+        _ => false,
+    }
 }
 async fn mcp(
     State(state): State<Arc<Mutex<Db>>>,
@@ -233,7 +163,7 @@ async fn mcp(
         return StatusCode::ACCEPTED.into_response();
     }
     if v["method"] == "tools/list" {
-        let tools:Vec<_>=schemas().into_iter().map(|(name,keys)|json!({"name":name,"inputSchema":{"type":"object","properties":keys.into_iter().map(|k|(k,json!({}))).collect::<BTreeMap<_,_>>()}})).collect();
+        let tools = schemas();
         return Json(json!({"jsonrpc":"2.0","id":v["id"],"result":{"tools":tools}}))
             .into_response();
     }
@@ -253,14 +183,24 @@ async fn mcp(
         if let Some(error) = db.tool_error.take() {
             return Json(json!({"jsonrpc":"2.0","id":v["id"],"result":{"isError":true,"content":[{"type":"text","text":error}]}})).into_response();
         }
-        let catalog = schemas();
-        let allowed = catalog.get(name).expect("unknown MCP tool");
-        for k in a.as_object().unwrap().keys() {
+        let schema = &schemas()
+            .iter()
+            .find(|t| t["name"] == name)
+            .expect("unknown tool")["inputSchema"];
+        for k in schema["required"].as_array().into_iter().flatten() {
             assert!(
-                allowed.contains(&k.as_str()),
-                "undocumented argument {k} to {name}"
+                a.get(k.as_str().unwrap()).is_some(),
+                "missing {k} in {name}"
             );
         }
+        for (k, v) in a.as_object().unwrap() {
+            let prop = schema["properties"].get(k).expect("undocumented argument");
+            assert!(matches_type(v, prop), "wrong type for {name}.{k}");
+        }
+        let metadata: Value = a["metadata"]
+            .as_str()
+            .map(|m| serde_json::from_str(m).unwrap())
+            .unwrap_or(Value::Null);
         let conv = a["conversation_id"].as_str().unwrap_or("");
         let pack = a["datapack_id"].as_str().unwrap();
         let agent = a["agent_id"].as_str().unwrap_or("");
@@ -268,7 +208,9 @@ async fn mcp(
         let result = match name {
             "conversation_create" => {
                 let id = key(&[pack, a["session_id"].as_str().unwrap()]);
-                db.conversations.entry(id.clone()).or_insert_with(||json!({"id":id,"agent_id":agent,"datapack_id":pack,"metadata":a["metadata"],"title":a["title"]}));
+                db.conversations.entry(id.clone()).or_insert_with(
+                    || json!({"id":id,"agent_id":agent,"datapack_id":pack,"title":a["title"]}),
+                );
                 db.messages.entry(id.clone()).or_default();
                 json!({"id":id})
             }
@@ -285,9 +227,9 @@ async fn mcp(
                 let list = db.messages.get_mut(conv).unwrap();
                 let duplicate = list.iter().any(|m| m["id"] == id);
                 if !duplicate {
-                    list.push(json!({"id":id,"input":a["input"],"output":a["output"],"metadata":a["metadata"]}));
+                    list.push(json!({"id":id,"input":a["input"],"output":a["output"],"metadata":metadata}));
                 }
-                if !duplicate && a["metadata"]["source_client"].is_string() {
+                if !duplicate && metadata["source_client"].is_string() {
                     let fact_id = format!("fact-{id}");
                     db.memories.insert(fact_id.clone(),json!({"id":fact_id,"memory":"Automatic fact: synthetic demo uses Rust.","agent_id":agent,"datapack_id":pack}));
                 }
@@ -310,13 +252,19 @@ async fn mcp(
             "memory_get_all" => {
                 let page = a["page"].as_u64().unwrap_or(1) as usize;
                 let size = a["page_size"].as_u64().unwrap_or(20) as usize;
-                let memories: Vec<_> = db
-                    .memories
+                let promoted = a["promoted"] == true;
+                let bucket = if promoted { &db.promoted } else { &db.memories };
+                let memories: Vec<_> = bucket
                     .values()
                     .filter(|m| m["datapack_id"] == pack)
                     .cloned()
                     .collect();
-                json!({"results":memories.iter().skip((page-1)*size).take(size).collect::<Vec<_>>(),"total":memories.len(),"total_pages":memories.len().div_ceil(size)})
+                let key = if promoted {
+                    "promoted_memories"
+                } else {
+                    "memories"
+                };
+                json!({(key):memories.iter().skip((page-1)*size).take(size).map(|m| json!({"id":m["id"],"data":m["memory"],"agent_id":m["agent_id"]})).collect::<Vec<_>>(),"total":memories.len(),"total_pages":memories.len().div_ceil(size).max(1)})
             }
             "memory_get_by_id" => db
                 .memories
@@ -343,8 +291,19 @@ async fn mcp(
                 m["memory"] = a["text"].clone();
                 json!({"success":true})
             }
+            "memory_promote" => {
+                if db.fail_promotion {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let id = a["memory_ids"][0].as_str().unwrap();
+                let m = db.memories.remove(id).expect("unknown promotion id");
+                assert!(m["memory"].as_str().unwrap().contains("publication_id"));
+                db.promoted.insert(id.into(), m);
+                json!({"success":true})
+            }
+            "memory_search" => json!({"results":db.memories.values().collect::<Vec<_>>()}),
             "context_search" => {
-                json!({"results":{"memory":[],"knowledge_base":[],"conversation":{"hits":[],"thread":[]}},"source_status":{"memory":"ok","knowledge_base":"ok","conversation":"ok"}})
+                json!({"results":{"memory":db.memories.values().collect::<Vec<_>>(),"knowledge_base":[],"conversation":{"hits":[],"thread":[]}},"source_status":{"memory":"ok","knowledge_base":"ok","conversation":"ok"}})
             }
             _ => unreachable!(),
         };

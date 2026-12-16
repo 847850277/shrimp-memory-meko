@@ -1,8 +1,16 @@
 # Shrimp Memory for Meko
 
+[Open the read-only demo](https://myapi.zhengpengde.vip/meko/) · [Run the handoff](docs/hackathon-demo.md) · [Meko API mapping](docs/meko-mapping.md)
+
+**ContextCon · Track 1 · One Memory, Every Coding Agent**
+
+A checkout cache expires after 90 milliseconds. The team meant 90 seconds. Open the first card, select **Run 2**, then expand **Source IDs** to see where the conversion was fixed. Switch to **Payment webhook deduplication** to see a decision still awaiting tests.
+
+The demo uses synthetic Codex events, real Meko conversations, a Vertex model and native MCP lookups under a separate Claude Code reader ID. It serves a verified snapshot. Visitors do not need credentials. To test locally without an account, run `cargo test --workspace` and `node scripts/check_ui.mjs`. The [demo guide](docs/hackathon-demo.md) includes live setup and a six-field handoff experiment.
+
 **One Memory, Every Coding Agent**：把 Codex、Claude Code、Antigravity 的编码回合自动保存到 Meko，提炼为完整知识卡，再让任意编码 Agent 通过 **Meko 原生 MCP + 召回 Skill** 找到记忆并核实原始证据。适用于 ContextCon 赛道 1 的跨 Agent 交接演示。
 
-全新独立的 Rust 两包工作区：`members = ["bin", "server"]`。原始 Run、完整卡片、话题目录、加工计划和 checkpoint 全部持久化到 Meko；本地只保留 Hook 的待发送文件、确认标记与进程锁。没有本地数据库，没有对外自建 MCP Server。
+全新独立的 Rust 两包工作区：`members = ["bin", "server"]`。原始 Run、完整卡片、话题目录、加工计划和 checkpoint 全部持久化到 Meko；本地只保留 Hook 的待发送文件、确认标记与进程锁。没有本地数据库，没有对外自建 MCP Server。可选的 `showcase` 模式只读取手动导出的展示快照。
 
 ```mermaid
 flowchart LR
@@ -99,7 +107,7 @@ Codex 支持 `turn_id` 选轮、JSONL transcript、用户补充请求与 notify 
 
 Agent 直接调用 `context_search`、`memory_get_all`、`memory_get_by_id`、`conversation_get` 等真实工具。Skill 识别 `[SHRIMP_CARD v1]` 和 `[SHRIMP_TOPIC_INDEX v1]`，读取完整卡片，按来源 writer 获取原文，再补查后续记录。Meko 自动提炼的未标记事实不会被 Worker 更新。
 
-统一写入者默认 `shrimp-collector`。**记忆跨 Agent 是同一个已认证用户的跨 Agent 命名空间读取；不同用户仅共享 datapack 不等于共享私人 memories。** 来源引用保留四元组 `conversation_id + message_id + writer_agent_id + run_id`，原文还保留真实 `source_client`。
+统一写入者默认 `shrimp-collector`。**同用户可以在多个 Agent 间检索。** 普通列表显式使用 `mine=true`，维护者默认可能看见其他成员。分享卡片需要审核后单独执行 `publish`。 来源引用保留四元组 `conversation_id + message_id + writer_agent_id + run_id`，原文还保留真实 `source_client`。
 
 ## 真实 Meko 验证
 
@@ -111,9 +119,23 @@ cargo run --release -p shrimp-memory-meko-server -- probe-meko
 ./target/release/shrimp-memory-meko-server probe-meko
 ```
 
-探针首先检查实际 `tools/list` schemas，然后验证 conversation 的创建、session/seed 去重、读取与列表 metadata，以及 memory add/update/get/get_all、context_search、跨 agent memory 读取和错误 writer 会话拒绝。它写入少量合成探针记录并返回 ID；不会删除用户资料。检索索引可能异步，成功调用不等于全文已可搜索。探针不是 Mock：没有真实凭据会明确失败。
+探针检查实际 `tools/list`、会话与 seed 去重、memory 增改查、两个检索工具和跨 Agent 权限。会在指定的演示 datapack 留下合成记录。首次写入异步可见，进程等待回读后再确认状态。
 
-本次交付的自动化测试运行在严格 Mock Meko 与 Mock LLM 上；未提供真实 Meko 凭据，**不声称已完成真实租户实测**。接口依据、返回形状假设和待验证项见 [docs/meko-mapping.md](docs/meko-mapping.md)。
+2026-12-16，真实 Meko MCP v3.2.4 返回 49 个工具。合成的 3 个 Codex 回合经真实 Vertex 提炼出 2 张卡和 2 个话题，审核后 2 份副本已 promote。使用 Claude Code 和 Antigravity 的不同 reader ID 实测召回，未修改客户端配置，未启动实际 IDE。重跑两个独立进程均处理 0 项。[复现步骤与实验边界](docs/hackathon-demo.md) · [真实接口差异](docs/meko-mapping.md)
+
+### 公开展示
+
+`serve` 是私有采集器。给它配置 `INGEST_TOKEN`，保持内网使用。公开部署单独执行 `showcase`。先逐条审核可发布的合成卡片与引用的原文，再执行下列命令。卡片与修订号可在私有 UI 查看。每张卡片单独确认后发布一次。
+
+```bash
+server=./target/release/shrimp-memory-meko-server
+"$server" publish harbor-checkout "$CARD_ID" "$REV"
+"$server" export-demo harbor-checkout claude_code:harbor-checkout /tmp/harbor.snapshot.json
+# Run in a separate process without credentials. Use a new file for each export.
+env -i "$server" showcase /tmp/harbor.snapshot.json --listen 127.0.0.1:8091
+```
+
+快照含完整的关联原文，去除采集 metadata，对会话名做哈希。禁止发布私人项目。导出会检查目录签名、提升副本、搜索命中和来源四元组。静态展示进程没有上游客户端、管理或采集路由，浏览请求不调用 Meko 或 LLM。前端资源内嵌，支持 `/`、`/ui` 及反代剥离前缀后的子路径。更新数据需要再次审核、导出并更换展示进程的只读快照。[部署步骤](docs/deployment.md)
 
 ## 运行与限制
 

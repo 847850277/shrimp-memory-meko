@@ -1,70 +1,230 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shrimp Memory · Meko</title>
-<style>body{margin:0;background:#101722;color:#e4eaf3;font:16px/1.6 system-ui}header,main{max-width:1100px;margin:auto;padding:24px}header{border-bottom:1px solid #304054}h1{margin:0;color:#ffb39c}input,select,button{font:inherit;padding:8px;border-radius:6px;background:#202d40;color:inherit;border:1px solid #4d6688}button{cursor:pointer}details{border:1px solid #304054;border-radius:8px;margin:12px 0;padding:12px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#172233;padding:14px;border-radius:5px}.meta{color:#91abc9;font-size:13px}.error{color:#ffb39c}label{display:inline-block;margin:12px 12px 0 0}</style>
-<header><h1>🦐 Shrimp Memory</h1><div>One Memory, Every Coding Agent · Meko</div><label>访问令牌 <input id="token" type="password" autocomplete="off" placeholder="如服务端已启用"></label><button id="load">连接</button><label>项目 <select id="project"></select></label></header>
-<main><p id="status">连接后浏览话题、完整知识卡与原始证据。</p><div id="tree"></div></main>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shrimp Memory · Meko</title>
+<style>
+:root{--ink:#173633;--sub:#546b67;--line:#d8e3de;--green:#096858;--mint:#e3f3ec;--paper:#fff;--hot:#d94628}
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7f5;color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+header{background:var(--ink);color:white}
+.wrap{margin:auto;width:min(1200px,93%)}
+header .wrap,.bar,.row,.byline{display:flex;align-items:center;gap:12px}
+header .wrap{height:68px}
+.brand{font-size:20px;letter-spacing:-.7px;font-weight:740}
+.subbrand{border-left:1px solid #66817d;padding-left:14px;font-size:14px;color:#cfddd9}
+#mode{margin-left:auto;color:#c0e6d9;font-size:13px}
+.bar{justify-content:space-between;margin:30px 0 18px;flex-wrap:wrap}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(28px,3vw,37px);line-height:1.18;letter-spacing:-1.35px}
+h2{font-size:clamp(20px,2.2vw,27px);line-height:1.26;letter-spacing:-.7px;margin:12px 0 18px;max-width:52ch}
+h3{font-size:17px;line-height:1.35}
+small,.sub,#status{font-size:13px;color:var(--sub)}
+#status{margin-top:6px}
+#status.error{color:#b9331c}
+label{font-size:13px;font-weight:600;color:var(--sub)}
+button,select,input{font:inherit;color:var(--ink);padding:9px 13px;background:white;border:1px solid #c6d5ce;border-radius:8px}
+select{font-size:15px;margin-left:8px;font-weight:600}
+button,select,summary{cursor:pointer}
+button:hover{background:var(--mint)}
+:focus-visible{outline:3px solid #ed8865;outline-offset:3px}
+#access{margin-bottom:20px}
+.layout{display:grid;grid-template-columns:minmax(240px,28%) minmax(0,1fr);gap:22px;align-items:start;padding-bottom:40px}
+.panel,article{background:var(--paper);border:1px solid var(--line);border-radius:16px;box-shadow:0 3px 8px #16363405}
+.panel{padding:20px 14px}
+.label{font:650 11px/1.35 ui-monospace,monospace;letter-spacing:1.4px;text-transform:uppercase;color:var(--sub)}
+.panel>.label{margin:0 8px 14px}
+section+section{margin-top:16px}
+.topic{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:680;padding:4px 8px}
+.topic:before{content:"";display:block;height:11px;width:14px;border:1.6px solid var(--green);border-radius:3px;box-shadow:inset 0 3px var(--mint);flex:none}
+.link{display:block;margin:6px 0 0 14px;width:calc(100% - 14px);border-color:transparent;text-align:left;font-size:14px;line-height:1.45;position:relative}
+.link:before{content:"";position:absolute;left:-7px;top:17px;height:6px;width:6px;background:#95ada5;border-radius:50%}
+.link span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.link small{display:block;margin-top:5px;font-size:12px}
+.link.active{background:var(--mint);color:#075949;font-weight:600}
+.link.active:before{background:var(--green)}
+#trace{padding:22px;margin-top:16px;overflow-wrap:anywhere}
+#trace h3{margin:12px 0 6px}
+.steps{margin:14px 0;color:var(--green);font:13px/1.9 ui-monospace,monospace}
+.steps div:before{content:"✓";margin-right:9px}
+article{overflow:hidden;overflow-wrap:anywhere}
+.content{padding:26px 32px}
+.byline{flex-wrap:wrap;gap:8px}
+.chip{display:inline-block;background:var(--mint);font-weight:600;color:var(--green);font-size:12px;padding:4px 9px;border-radius:6px}
+#body p{white-space:pre-wrap;margin:10px 0;line-height:1.55;color:#324d48}
+#body strong{color:var(--ink)}
+.evidence{padding:22px 32px 26px;background:#fcfbf8;border-top:1px solid var(--line)}
+.evidence .label{color:#ad4527}
+.row{flex-wrap:wrap}
+#sources{margin-top:14px;gap:9px}
+#sources button{font-size:13px;font-weight:600}
+#sources .active{border-color:#ec856d;color:#a83016;background:#fff1e9}
+.run{white-space:pre-wrap;margin-top:18px}
+.run p{margin:5px 0 14px}
+details{font-size:13px;color:var(--sub);margin-top:15px}
+summary{font-weight:600}
+code{font:12px/1.7 ui-monospace,monospace;display:block;margin-top:6px;white-space:pre-wrap}
+[hidden]{display:none!important}
+@media(max-width:760px){.layout{grid-template-columns:1fr;gap:14px}.subbrand{display:none}.brand{font-size:17px}#mode{font-size:11px}header .wrap{height:56px}.bar{margin:18px 0 14px}.content,.evidence{padding:19px}.panel{padding:15px 12px}#trace{padding:16px;margin-top:12px}.steps{display:flex;flex-wrap:wrap;gap:0 9px;margin:8px 0}.link{margin-top:2px;padding:7px 12px}.link span{-webkit-line-clamp:1}.link small{display:none}section+section{margin-top:6px}}
+</style></head>
+<body>
+<header><div class="wrap">
+<svg width="38" height="38" viewBox="0 0 44 44" fill="none" stroke="#ff8568" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+<path d="M8 13C19 2 39 9 38 23C37 34 26 39 16 34L10 39L10 30L4 24L16 25Q23 31 28 24L19 23Q9 21 8 13Z" fill="#ff8568"/>
+<path d="M11 14L4 9M13 11L9 4"/><path d="M27 10L23 21M36 17L28 21M35 30L28 26M24 34L24 29" stroke="#173633" stroke-width="2"/><circle cx="15" cy="14" r="2.2" fill="#173633" stroke="none"/></svg>
+<div class="brand">Shrimp Memory</div><div class="subbrand">Powered by Meko</div><div id="mode">Read-only view</div></div></header>
+<main class="wrap">
+<div class="bar"><div><h1>Project memory</h1><p id="status" aria-live="polite">Loading project…</p></div>
+<label>Project <select id="project"></select></label></div>
+<div id="access" hidden><label>Access token <input id="token" type="password" autocomplete="off"></label> <button id="load">Connect</button></div>
+<div class="layout">
+<aside><div class="panel"><div class="label">Topic tree</div><nav id="tree" aria-label="Project topics"></nav></div>
+<div class="panel" id="trace" hidden></div></aside>
+<article id="card" hidden><div class="content"><div class="byline" id="meta"></div><h2 id="title"></h2><div id="body"></div>
+<details id="ids"><summary>Memory IDs</summary><code id="identity"></code></details></div>
+<div class="evidence"><div class="label">Original evidence</div><div id="sources" class="row"></div><div id="original" aria-live="polite"></div></div>
+</article>
+</div></main>
 <script>
 const el = id => document.getElementById(id);
-function node(tag, text) {
+const prefix = location.pathname.replace(/\/ui\/?$/, '').replace(/\/$/, '');
+const base = prefix + '/api/v1/projects';
+let revision = 0, requestNumber = 0, captured = '';
+function node(tag, text, cls = '') {
   const element = document.createElement(tag);
   element.textContent = text;
+  element.className = cls;
   return element;
+}
+function errorMessage(error) {
+  el('status').className = 'error';
+  el('status').textContent = error.message;
 }
 async function api(path) {
   const headers = {};
   if (el('token').value) headers.Authorization = 'Bearer ' + el('token').value;
-  const response = await fetch(path, {headers});
-  if (!response.ok) throw new Error('请求失败：HTTP ' + response.status);
+  const response = await fetch(base + path, {headers,redirect:'error'});
+  if (!response.ok) {
+    if (response.status === 401) el('access').hidden = false;
+    throw new Error('Could not load memory (HTTP ' + response.status + ').');
+  }
   return response.json();
 }
+function mark(list, selected) {
+  for (const item of list) {
+    const active = item === selected;
+    item.className = item.className.replace(' active','') + (active ? ' active' : '');
+    item.setAttribute('aria-pressed',String(active));
+  }
+}
+async function source(project, src, button) {
+  const ticket = ++requestNumber;
+  mark(el('sources').children, button);
+  el('original').replaceChildren(node('p','Loading evidence…','sub'));
+  try {
+    const result = await api('/' + encodeURIComponent(project) + '/runs/' + encodeURIComponent(src.run_id));
+    if (ticket !== requestNumber) return;
+    const run = result.run;
+    if (run.run_id !== src.run_id || run.project !== project ||
+        ['conversation_id','message_id','writer_agent_id'].some(k => result.source[k] !== src[k])) {
+      throw new Error('Source identity mismatch.');
+    }
+    const text = node('div','','run');
+    text.append(node('div',run.source_client + ' · ' + run.captured_at.slice(0,19).replace('T',' ') + ' UTC','sub'),
+      node('p',run.request),node('strong','Response'),node('p',run.response));
+    const ids = node('details','');
+    ids.append(node('summary','Source IDs'),node('code','Run  ' + src.run_id + '\nConversation  ' + src.conversation_id +
+      '\nMessage  ' + src.message_id + '\nWriter  ' + src.writer_agent_id));
+    text.append(ids);
+    el('original').replaceChildren(text);
+  } catch (error) {
+    if (ticket === requestNumber) el('original').replaceChildren(node('p',error.message,'error'));
+  }
+}
+function display(card, project, index, buttons, selected) {
+  ++requestNumber;
+  mark(buttons, selected);
+  el('card').hidden = false;
+  el('title').textContent = card.title;
+  el('meta').replaceChildren(node('span',card.shared_memory_id ? 'Shared in Meko' : 'Knowledge card','chip'),
+    node('span','Revision ' + card.rev + '  ·  ' + card.updated_at.slice(0,10),'sub'));
+  el('identity').textContent = ['Card  ' + card.card_id,'Working memory  ' + card.memory_id,
+      card.shared_memory_id && 'Promoted memory  ' + card.shared_memory_id,index && 'Topic index  ' + index].filter(Boolean).join('\n');
+  el('ids').open = false;
+  el('body').replaceChildren();
+  for (const line of card.body.trim().split(/\n\s*\n/)) {
+    const label = line.match(/^([^:\n]{1,28}:)\s+([\s\S]+)/);
+    const p = node('p',label ? '' : line);
+    if (label) p.append(node('strong',label[1] + ' '),node('span',label[2]));
+    el('body').append(p);
+  }
+  el('trace').hidden = !card.recall;
+  if (card.recall) {
+    const steps = node('div','','steps');
+    for (const method of ['context_search','memory_search','memory_get_all']) {
+      if (card.recall[method]) steps.append(node('div',method));
+    }
+    steps.append(node('div','conversation_get × ' + card.recall.verified_sources));
+    const reader = card.recall.reader.split(':')[0];
+    const names = new Map([['codex','Codex'],['claude_code','Claude Code'],['claude-code','Claude Code'],['antigravity','Antigravity']]);
+    const clients = card.recall.clients || [];
+    const from = clients.map(name => names.get(name) || name).join(' + ');
+    el('trace').replaceChildren(node('div','Cross-agent recall','label'),
+      node('h3',(from ? from + ' → ' : '') + 'Meko → ' + (names.get(reader) || reader)),node('p','MCP reader · ' + card.recall.reader,'sub'),
+      steps,node('p','Synthetic coding turns. Verified against Meko on ' + captured.slice(0,10) + '.','sub'));
+  }
+  el('original').replaceChildren();
+  el('sources').replaceChildren();
+  for (const [n,src] of card.sources.entries()) {
+    const button = node('button','Run ' + (n+1) + '  ·  ' + src.run_id.slice(0,8));
+    button.onclick = () => source(project, src, button);
+    el('sources').append(button);
+  }
+  if (card.sources.length) el('sources').children[0].onclick();
+}
 async function tree() {
+  const token = ++revision;
+  ++requestNumber;
   el('tree').replaceChildren();
+  el('card').hidden = el('trace').hidden = true;
+  el('status').className = '';
   const project = el('project').value;
-  if (!project) { el('status').textContent = '尚无已采集项目。'; return; }
-  const data = await api('/api/v1/projects/' + encodeURIComponent(project) + '/tree');
-  el('status').textContent = data.topics.length ? '点击卡片来源查看原始 Run。' : '尚无知识卡；采集后等待提炼。';
+  if (!project) { el('status').textContent = 'No captured projects yet.'; return; }
+  el('status').textContent = 'Loading topics…';
+  const data = await api('/' + encodeURIComponent(project) + '/tree');
+  if (token !== revision) return;
+  const buttons = [], runs = new Set();
   for (const topic of data.topics) {
-    const section = node('section', '');
-    section.append(node('h2', topic.topic_title));
+    const section = node('section','');
+    section.append(node('div',topic.topic_title,'topic'));
     for (const card of topic.cards) {
-      const details = node('details', '');
-      details.append(node('summary', card.title));
-      const meta = node('p', 'Rev ' + card.rev + ' · ' + card.updated_at + ' · ' + card.card_id);
-      meta.className = 'meta';
-      details.append(meta, node('pre', card.body));
-      for (const source of card.sources) {
-        const button = node('button', '来源 ' + source.run_id.slice(0, 10));
-        button.onclick = async () => {
-          try {
-            const result = await api('/api/v1/projects/' + encodeURIComponent(project) + '/runs/' + encodeURIComponent(source.run_id));
-            const old = details.querySelector('.run');
-            if (old) old.remove();
-            const run = result.run;
-            const original = node('pre', run.source_client + ' · ' + run.captured_at + '\n\n请求\n' + run.request + '\n\n回复\n' + run.response);
-            original.className = 'run';
-            details.append(original);
-          } catch (error) { el('status').textContent = error.message; }
-        };
-        details.append(button);
-      }
-      section.append(details);
+      const button = node('button','','link');
+      button.append(node('span',card.title),node('small',card.sources.length + (card.sources.length === 1 ? ' source' : ' sources')));
+      button.onclick = () => display(card,project,data.index_memory_id,buttons,button);
+      buttons.push(button);
+      for (const src of card.sources) runs.add(src.run_id);
+      section.append(button);
     }
     el('tree').append(section);
   }
+  const count = (n,unit) => n + ' ' + unit + (n === 1 ? '' : 's');
+  el('status').textContent = buttons.length ? [count(data.topics.length,'topic'),count(buttons.length,'card'),count(runs.size,'source run')].join('   ·   ') : 'No cards yet. Waiting for distillation.';
+  if (buttons.length) buttons[0].onclick();
 }
 async function connect() {
   try {
-    const data = await api('/api/v1/projects');
+    const data = await api('');
+    captured = data.generated_at || '';
+    el('mode').textContent = captured ? 'Read-only snapshot' : 'Read-only view';
     el('project').replaceChildren();
     for (const project of data.projects) {
-      const option = node('option', project);
+      const option = node('option',project);
       option.value = project;
       el('project').append(option);
     }
     await tree();
-  } catch (error) { el('status').textContent = error.message; }
+  } catch (error) { errorMessage(error); }
 }
 el('load').onclick = connect;
-el('project').onchange = () => tree().catch(error => el('status').textContent = error.message);
+el('project').onchange = () => tree().catch(errorMessage);
 connect();
-</script></html>
+</script></body></html>

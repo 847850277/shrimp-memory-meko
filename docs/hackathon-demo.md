@@ -1,33 +1,83 @@
-# ContextCon 赛道 1：One Memory, Every Coding Agent
+# One Memory, Every Coding Agent
 
-## 演示目标
+[Open Harbor Checkout](https://myapi.zhengpengde.vip/meko/). The public console contains a reviewed snapshot of synthetic coding turns processed with real Meko and a Vertex model. You can inspect both topics, both published cards and three source runs without credentials.
 
-用同一公开/合成 demo 项目、同一 Meko 用户和 datapack，让 Codex 完成一次工作，再让新的 Claude Code 会话通过共享记忆继续；Antigravity 作为第三客户端验证。录屏展示知识卡背后的原文，证明记忆能核实而不是模型凭空补全。
+## A two-minute handoff
 
-## 录屏脚本（约 4 分钟）
+1. Open **Checkout price cache**. The team chose 90 seconds. Select **Run 2** to see why passing 90 to the SDK caused near-instant expiration. Expand **Source IDs**. The underlying writer is the collector and the source client is Codex.
+2. Open **Memory IDs**. The working card, promoted copy and topic index have separate Meko IDs. The working card can still change. The shared copy records what a reviewer chose to publish.
+3. In a fresh Claude Code session with the same dedicated datapack and [recall skill](../skills/shrimp-meko-recall/SKILL.md), ask the question below. Use project-local setup only. Keep credentials off screen. If demonstrating the CLI replay instead, identify the reader as a simulated client.
+4. Select **Payment webhook deduplication**. Compare the stable event ID with the per-attempt delivery ID. The original turn explicitly leaves integration testing open.
 
-1. **0:00—0:30，边界**：展示架构图、Meko 原生 MCP 和已安装 Skill。说明 bin 只 HTTP 上报、server 不对外提供 MCP。使用临时演示凭据，录屏隐藏环境值、账户信息和终端历史。
-2. **0:30—1:15，Codex 留下可复用知识**：在合成缓存服务任务中确认 TTL 单位为秒、空值不缓存、实现已完成但仅本地测试。Stop 自动上报。控制台打开原始 Run，展示 source_client=codex、request/response 和耗时。
-3. **1:15—1:50，自动提炼**：展示 Worker 输出的完整卡片、rev、来源引用。增加一次 Codex 回合，说明 TTL 边界已补测；卡片 update_memory 而不是另造同义卡。再重复确认，展示 merge 只加来源。
-4. **1:50—2:50，Claude 接手**：开启空白上下文的新会话，要求“使用 shrimp-meko-recall，为缓存功能补接口层”。显示 Meko 原生 context_search → memory_get_by_id → 使用来源 writer 的 conversation_get。Claude 引用旧决定与最新测试状态，并根据当前代码继续工作。
-5. **2:50—3:20，第三 Agent 与证据纠正**：Antigravity 核查同一记忆。若新证据改变结论，先读后续 Run，再说明最新状态；不把历史计划称为当前已验证事实。
-6. **3:20—4:00，恢复与对照**：展示本地 Mock 的超时/重启测试结果，以及单实例/真实租户待实测边界。给出同任务“有记忆/无记忆”测量表，明确每项为实测或空白，不把估算当结果。
+> Use shrimp-meko-recall on harbor-checkout. How should a new adapter cache prices across stores? Find the expiry boundary and the failure we already fixed. Cite the exact source turns and distinguish local checks from production verification.
 
-如果使用真实服务演示，先在专用 datapack 运行 `probe-meko`。无真实凭据时可执行 `cargo test --workspace` 展示确定性链路验证，但必须标为 Mock，不冒充云端现场。
+## Reproduce with a dedicated account workspace
 
-## 公平对照模板
+Requirements include Rust 1.97.0, Python 3.10+, a fresh dedicated Meko datapack and access to an OpenAI-compatible model. Use an owner or maintainer for explicit publication. Keep the same account across readers. Do not run the collector and maintenance commands concurrently.
 
-实验固定同一任务、代码快照、Agent/模型版本、权限、提示、机器与测试集。无记忆组使用空会话并禁用 Meko 召回；有记忆组使用独立空会话但启用原生 MCP + Skill。至少做 3 对运行、交换顺序，记录中位数与原始值。不要向无记忆组泄露已提炼结论。
+```bash
+cargo build --release --workspace --locked
+server=./target/release/shrimp-memory-meko-server
+read -rsp 'Meko key ' MEKO_API_KEY
+read -rp 'Dedicated datapack ID ' MEKO_DATAPACK_ID
+export MEKO_API_KEY MEKO_DATAPACK_ID
+export INGEST_TOKEN="$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
+export DISTILL_WINDOW=2 DISTILL_OVERLAP=0
+export LLM_BACKEND=disabled
+"$server" probe-meko
+"$server" serve &
+collector=$!
+sleep 1
+python3 scripts/seed_demo.py
+kill -INT "$collector"
+wait "$collector"
+```
 
-| 指标 | 无共享记忆 | 有共享记忆 | 口径 |
-|---|---|---|---|
-| 完成耗时（秒） | 待测 | 待测 | 提交任务到验收测试完成 |
-| 输入/输出 token | 待测 | 待测 | 客户端/供应商实际 usage，计入 recall 与提炼摊销 |
-| 重复调查次数 | 待测 | 待测 | 再次询问或查找已有决定的次数 |
-| 人工澄清轮数 | 待测 | 待测 | 非自动工具交互 |
-| 违反历史约定次数 | 待测 | 待测 | 根据固定验收规则判定 |
-| 原始证据可追溯率 | 待测 | 待测 | 有 conversation+message+run 引用的结论 / 引用历史结论总数 |
-| 任务成功率 | 待测 | 待测 | 固定测试集全部通过的比例 |
-| 记忆维护成本 | 不适用 | 待测 | 提炼 token、Meko 调用次数和耗时单独列出 |
+The script posts three synthetic Stop events via the real Hook binary. It isolates the outbox in a temporary directory. Allow for asynchronous conversation visibility. Observe the private UI at `http://127.0.0.1:8090/ui` while the collector runs. Use its own token locally only.
 
-改进率 = `(无记忆指标 - 有记忆指标) / 无记忆指标 × 100%`，只适用于越低越好的指标且分母非零；成功率/追溯率比较百分点。保留失败样本，不只选择最好的一次。真实数据目前为空，本仓不提供编造的节省比例或比赛获奖承诺。
+```bash
+export LLM_BACKEND=openai
+read -rp 'HTTPS chat completions URL ' LLM_URL
+read -rp 'Model name ' LLM_MODEL
+read -rsp 'Model key ' LLM_API_KEY
+export LLM_URL LLM_MODEL LLM_API_KEY
+"$server" distill-once
+"$server" topics
+"$server" distill-once
+"$server" topics
+```
+
+For Vertex's OpenAI-compatible endpoint set `LLM_BACKEND=vertex` instead. Review each card and every referenced turn in the private UI or Meko. Unselected evidence can remain pending and model decisions can differ. For the recorded run, a second process reported zero newly processed runs and zero newly classified cards.
+
+The following steps publish a reviewed, immutable copy into the shared collection. Run the first command block for **each** approved card and retain the price card ID for recall. Do not publish confidential records.
+
+```bash
+read -rp 'Reviewed card_id ' CARD_ID
+read -rp 'Reviewed revision ' REV
+"$server" publish harbor-checkout "$CARD_ID" "$REV"
+```
+
+```bash
+umask 077
+work=$(mktemp -d)
+read -rp 'Price card_id ' PRICE_ID
+"$server" recall harbor-checkout claude_code:harbor-checkout "$PRICE_ID" \
+  'Harbor checkout price cache TTL store isolation SDK milliseconds and missing prices' > "$work/recall.json"
+python3 scripts/compare_handoff.py "$work/recall.json"
+"$server" export-demo harbor-checkout claude_code:harbor-checkout "$work/demo.snapshot.json"
+env -i "$server" showcase "$work/demo.snapshot.json" --listen 127.0.0.1:8091
+```
+
+Open `http://127.0.0.1:8091/ui`. The demo server runs without provider credentials. For a public deployment follow the [isolation guide](deployment.md). If the model produced a different set of cards, inspect those cards and rerun the relevant query. Do not substitute guessed source IDs. A search miss can indicate indexing lag.
+
+## Measured comparison
+
+On 2026-12-16 the same Vertex model (`deepseek-ai/deepseek-v4.1-flash-maas`, temperature 0.1) handled six fresh policy requests in three pairs. Within a pair only the evidence field changed, from null to the verified price card body. The common prompt required null for unknowns. The six exact checks were the key format, SDK TTL, missing price, upstream error, zero price and the stale boundary. The ground truth was fixed from the synthetic Codex turns.
+
+| Pair | First condition | No memory | Verified card |
+|---|---|---:|---:|
+| 1 | No memory | 0/6 | 6/6 |
+| 2 | Verified card | 0/6 | 6/6 |
+| 3 | No memory | 0/6 | 6/6 |
+
+This measures recovery of a project-specific contract that was absent from the baseline. It is a single-task check, not a measure of overall coding performance, cost or speed. The CLI used separate reader identities on real MCP. The comparison uses a model API, with no claim of three desktop clients running, code merging or an actual checkout rollout.

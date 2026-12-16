@@ -27,11 +27,19 @@ for directory, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d not in {'.git', 'target'}]
     for name in names:
         files.append(str((Path(directory) / name).relative_to(root)))
-allowed_hosts = {'github.com', 'docs.mekodata.ai', 'mcp.mekodata.ai', 'modelcontextprotocol.io', 'learn.chatgpt.com', 'code.claude.com', 'antigravity.google', 'opensource.org', 'docs.rs', 'crates.io', 'registry.npmjs.org', 'static.crates.io', 'index.crates.io'}
+allowed_hosts = {'github.com', 'myapi.zhengpengde.vip', 'docs.mekodata.ai', 'mcp.mekodata.ai', 'modelcontextprotocol.io', 'learn.chatgpt.com', 'code.claude.com', 'antigravity.google', 'opensource.org', 'docs.rs', 'crates.io', 'registry.npmjs.org', 'static.crates.io', 'index.crates.io'}
 secret_patterns = [r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----', r'\bgh[pousr]_[A-Za-z0-9]{25,}\b', r'\bgithub_pat_[A-Za-z0-9_]{30,}\b', r'\bmko_tkn_[A-Za-z0-9_-]{16,}\b', r'\bsk-[A-Za-z0-9_-]{20,}\b', r'\bAKIA[A-Z0-9]{16}\b']
+secret_patterns += [
+    r'(?i)(?:^|[\s"\'\x60])(?:~|/[^\s]+)?/\.ssh/[\w.-]+',
+    r'(?i)(?:^|\s)(?:MEKO_API_KEY|LLM_API_KEY|DATABASE_PASSWORD|MYSQL_PASSWORD|INGEST_TOKEN)\s*=\s*["\']?[a-zA-Z0-9_./+-]{16,}',
+    r'(?i)(?:postgres(?:ql)?|mysql)://[^/@\s]+:[^@\s]+@',
+    r'\bAIza[\w-]{35}\b',
+]
 for relative in sorted(set(filter(None, files))):
     path = root / relative
-    if path.name == '.env' or path.name.startswith('.env.') or path.suffix in {'.pem', '.key'}:
+    if (path.name in {'.env', '.meko_key', 'id_rsa', 'id_ed25519'} or '.env.' in path.name
+            or path.suffix in {'.pem', '.key', '.env', '.p12', '.pfx', '.ppk', '.secret'}
+            or path.name.endswith('.snapshot.json')):
         issues.append((relative, 'credential file'))
     if path.is_symlink():
         issues.append((relative, 'unexpected symlink')); continue

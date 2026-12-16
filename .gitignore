@@ -7,3 +7,13 @@
 /shrimp-spool/
 /config.local.*
 /probe-output*.json
+*.env
+*.env.*
+.meko_key
+*.p12
+*.pfx
+*.ppk
+*.secret
+*.snapshot.json
+recall*.json
+__pycache__/

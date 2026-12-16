@@ -1,6 +1,6 @@
 # Meko 接口核对与数据映射
 
-核对日期：2026-12-11。以下是公开官方文档核实与本地 Mock 验证记录，**不是已在真实租户执行的报告**。运行 `probe-meko` 才能验证用户部署。
+2026-12-16 在专用合成数据环境实测。Meko MCP v3.2.4 协商协议 `2025-03-26`，通过 SSE 返回 49 项工具。仓库保存[全部 49 个 inputSchema](meko-tools-v3.2.4.json)，只保留服务器名、版本、工具名和原始输入 Schema。测试直接读取这份清单。探针在写入前核对 11 个实际使用的工具及参数。
 
 ## 官方依据
 
@@ -19,13 +19,14 @@
 | `conversation_create` | `agent_id, session_id, datapack_id, title, metadata` | session_id 重连已有容器；项目/客户端/会话/写入者生成稳定 session ID |
 | `conversation_add_message` | `conversation_id, input, output, agent_id, metadata, seed, datapack_id` | seed=run_id；状态日志使用项目+writer+事件的稳定 seed；不传隐藏推理 |
 | `conversation_get` | `conversation_id, agent_id, include_messages, limit, offset, datapack_id` | 必须使用原会话 writer；原文和状态均完整分页 |
-| `conversation_list` | `datapack_id, agent_id, limit, offset` | agent_id 是追踪归属而非读取过滤；按 metadata 发现本项目会话 |
+| `conversation_list` | `datapack_id, agent_id, conversation_id, limit, offset` | agent_id 是追踪归属而非读取过滤；按 writer 和标题发现，逐条核对原文中的 project |
 | `memory_add` | `text, conversation_id, agent_id, metadata, datapack_id` | 不支持 seed；应用负责保守查重，禁止通用重试器直接重试 |
 | `memory_update` | `memory_id, text, conversation_id, agent_id, datapack_id` | 替换完整正文，必须是 writer；不假设能够单独更新 metadata |
-| `memory_get_all` | `conversation_id, agent_id, datapack_id, page, page_size` | page 从 1 开始，page_size=100；遍历 total_pages 并核对 total，重复稳定扫描 |
+| `memory_get_all` | `conversation_id, agent_id, datapack_id, page, page_size, mine 或 promoted` | page 从 1 开始，page_size=100；遍历 total_pages 并核对 total，重复稳定扫描 |
 | `memory_get_by_id` | `memory_id, conversation_id, agent_id, datapack_id` | 精确读回写入正文；Meko ID 不等同程序 card_id |
 | `context_search` | `query, conversation_id, agent_id, datapack_id, limit` | 探针与 Skill 开放式召回；检查分源状态 |
-| `memory_search`（Skill） | `query, conversation_id, agent_id, limit, datapack_id` | context 搜索失败或遗漏时针对性确认；不是无结果就断言不存在 |
+| `memory_search` | `query, conversation_id, agent_id, limit, datapack_id` | context 搜索失败或遗漏时针对性确认；不是无结果就断言不存在 |
+| `memory_promote` | `conversation_id, memory_ids, agent_id, datapack_id` | 由维护者显式执行。提升后工作区内的待发布副本会被移走，原工作卡继续保留 |
 
 认证使用 `Authorization: Bearer <runtime value>`；Key 不放 URL。保留官方要求的 `User-Agent: meko-mcp-installer/1.0` 产品标识，附加本项目版本。`Accept` 同时包含 JSON 和 SSE。初始化协商协议版本，回传 `Mcp-Session-Id` 与协商后的 `MCP-Protocol-Version`。session 404 可重新 initialize；网络/5xx/429 有限退避，鉴权/参数/配额错误不当作空列表。JSON-RPC error、MCP isError、业务 error/detail 分层识别，错误日志不输出上游正文和凭据。
 
@@ -62,25 +63,18 @@
 
 恢复该暂停：先确保只有一个 Worker；通过原生 MCP/管理界面完整查找 card_id、extract_batch_id 与写入者，并等待可见性恢复。找到匹配记录后直接重启即可恢复。若人工确认从未写入，可从状态 Plan 取回**完整的程序生成 text**，在官方 Meko 工具中明确授权后补写一条，Worker 随后读回并提交。不要删除全部 checkpoint、重新生成 card_id 或盲目重复 add。本仓不提供绕过保护的自动重置开关。
 
-## 返回形状与待实测项
+## 云端实测与 Mock 合约
 
-官方文档提供输入和部分返回示例，并未完整承诺所有部署的输出 JSON schema。客户端支持 MCP `structuredContent` 或单个 JSON text content；支持顶层对象及 `data` 包装。以下是**显式兼容假设**，不伪称已在云端确认：
+- 创建专用 datapack 时 REST `POST /api/v1/datapacks` 使用 `name` 和 `description`，不填尚未注册的 REST agent。后续读写都显式指定该专用 ID。MCP 的 `agent_id` 与 REST 建包归属分开。
+- `conversation_create`、`conversation_add_message` 和 `memory_add` 的 `metadata` 参数都接受序列化 JSON **字符串**。创建返回 `id`。同 session 重连得到相同 32 位十六进制 ID。同 seed 两次返回相同 `message_id`，读回只有一条。
+- `conversation_list` 返回 `conversations` 与 `has_more`，条目含 `id, agent_id, title`，没有项目 metadata。`conversation_get` 的会话 metadata 可能是展示字符串。程序识别采集器的 `project / source_client` 标题与 writer，验证每个 `[SHRIMP_RUN v1]` 的 project、原文与 output。不解析 Python 表达式。
+- `conversation_add_message` 返回 `status=accepted` 后，新消息可能暂时不可见。Worker 等待 journal 的同 ID、同内容事件可读，再进行下一步。源会话的 `messages` 含 `message_id, input, output`。错误 writer 实测返回 `agent_id_mismatch`。
+- `memory_add` 返回 `results[].id`，`memory_get_by_id` 和 `memory_search` 使用 `memory`。普通列表使用 `memories[].data`，共享列表使用 `promoted_memories`，两者都有 `total, total_pages`。普通卡片处理使用 `mine=true`，避免管理员默认范围包含其他成员。UI 不转发 Meko 返回的作者或账号字段。
+- `context_search` 返回 `results.memory`、`results.knowledge_base`、`results.conversation`。本次未强制要求可选的 `source_status`。连通性探针只确认工具调用，`recall` 还要求两个检索工具都实际命中目标、分页可见、精确读取一致、每条原始证据可核对。导出另要求 reader 读到对应提升副本。
+- 本次云端样本小于一页。超过 100 项的分页、连接中断、丢失 add 回包、checkpoint 失败和错误模型输出由 Mock 做故障注入。真实服务曾间歇返回 HTTP 403，客户端显式报错，不把拒绝访问当作空列表。
 
-- create 返回 `id` / `conversation_id`；add_message 返回 `message_id` / `trace_id` / `id`。
-- conversation_list 返回 `conversations` / `results` 数组或直接数组；条目含 project metadata 和 writer。conversation_get 的 `messages` 可能位于 conversation 包装下；消息 input/output 应原样字符串返回。
-- memory_get_all 返回 `results` / `memories` 与 `total, total_pages`；条目使用 `id`/`memory_id` 和 `memory`/`text`。memory_add 的结果列表、单条 lookup 包装均在探针中验证。未知形状报错，不能假装空数据。
-- 用户身份/权限、分页稳定性、session_id/seed 去重、read-after-write 延迟、context_search 分源状态，以及跨 agent_id 可读性，都必须使用目标部署确认。
-- 官方技能说明 tracing conversation_id 应为 32-hex；本项目独立读追踪 ID 使用该格式，来源 ID 使用真实返回。实际 conversation 返回 ID 的格式与各方法接受范围需探针确认。
-- 新旧部署可能不支持分页；此实现要求较新接口，拒绝静默退回“仅最新 20 条”。
+## 发布与一致性
 
-真实验证清单：
+`publish PROJECT CARD_ID REV` 在单写锁内读取当前工作卡，拒绝未知 ID、其他项目、未归类或版本不符的卡。审核后复制完整 `[SHRIMP_CARD v1]`，增加由内容派生的 `publication_id`。副本使用独立 add 尝试记录，不进入 Distiller 的候选集合。`memory_promote` 是单向操作，只传这份副本的 Meko ID。重复发布先检查共享列表，回包不确定时按内容回查。工作卡以后可继续修订，旧共享版本代表历史，需显式审核并发布新版本。
 
-- [ ] `probe-meko` tools/list 参数检查通过（无需 LLM）。
-- [ ] Bearer/User-Agent、session headers、JSON/SSE 与会话重连通过。
-- [ ] 同 session 两次 create 返回相同 ID；同 seed 两次 add 只留一条，原文读取和列表 metadata 正常。
-- [ ] add/update/get_by_id/get_all 保留完整结构化正文，包含分页与 readback。
-- [ ] 其他 reader 可读 memory；非 owner 读取 conversation 得到 agent_id_mismatch，保存的 writer 可读。
-- [ ] context_search 成功并检查各源状态；等待异步索引后再验证搜索命中。
-- [ ] 启用真实 LLM 后，用三个客户端脱敏回合验证 cards/来源/目录，重启无重复。
-
-本地 Mock 已测试上述可模拟行为，以及丢失 add 回包、checkpoint 失败、未知来源、分页、项目隔离和异步唤醒。Mock 不是官方服务实现，不能取代以上待实测项。
+`export-demo` 要求 Topic Index 的签名覆盖当前所有卡片，每张都有匹配的提升副本，且读取者能从两个搜索入口发现它。按卡片引用收集对应的原始回合。独立的 `showcase` 只读这份快照。网页显示导出时间，数据不会随访客请求刷新。

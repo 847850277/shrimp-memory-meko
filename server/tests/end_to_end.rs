@@ -167,9 +167,12 @@ async fn all_agents_http_distillation_timeout_recovery_topics_and_console() {
                 .all(|(_, m)| m["memory"] == "Automatic fact: synthetic demo uses Rust.")
         );
         for (name, args) in &db.calls {
-            if name == "conversation_add_message" && args["metadata"]["source_client"].is_string() {
+            if name == "conversation_add_message" {
+                let meta: Value = serde_json::from_str(args["metadata"].as_str().unwrap()).unwrap();
                 assert_eq!(args["agent_id"], "shrimp-collector");
-                assert_eq!(args["seed"], args["metadata"]["run_id"]);
+                if meta["source_client"].is_string() {
+                    assert_eq!(args["seed"], meta["run_id"]);
+                }
             }
         }
     }
@@ -494,4 +497,199 @@ async fn skip_records_progress_without_fabricating_memory() {
     assert_eq!(mock.count("memory_add"), 0);
     assert_eq!(store.state("demo").await.unwrap().processed.len(), 1);
     assert_eq!(engine.distill_project("demo").await.unwrap(), 0);
+}
+
+#[test]
+fn full_meko_catalog_rejects_contract_drift() {
+    let mut tools = support::schemas().clone();
+    assert_eq!(tools.len(), 49);
+    probe::validate_tools(&tools).unwrap();
+    let create = tools
+        .iter_mut()
+        .find(|t| t["name"] == "conversation_create")
+        .unwrap();
+    create["inputSchema"]["properties"]["metadata"] = json!({"type":"object"});
+    assert!(probe::validate_tools(&tools).is_err());
+    let mut tools = support::schemas().clone();
+    tools.retain(|t| t["name"] != "memory_promote");
+    assert!(probe::validate_tools(&tools).is_err());
+}
+
+#[tokio::test]
+async fn overlapping_windows_ingest_seed_and_late_evidence_survive_restart() {
+    let mock = Mock::start().await;
+    let store = Arc::new(Store::new(mock.config()).unwrap());
+    for i in 0..8 {
+        let run = raw("demo", i);
+        let a = store.ingest(&run).await.unwrap();
+        let b = store.ingest(&run).await.unwrap();
+        assert_eq!(a, b);
+    }
+    assert_eq!(store.runs("demo").await.unwrap().len(), 8);
+    let engine = Engine::new(store.clone()).unwrap();
+    assert_eq!(engine.distill_project("demo").await.unwrap(), 8);
+    let sizes: Vec<_> = mock
+        .db
+        .lock()
+        .unwrap()
+        .llm_requests
+        .iter()
+        .filter_map(|(_, v)| {
+            let payload: Value =
+                serde_json::from_str(v["messages"][1]["content"].as_str().unwrap()).unwrap();
+            payload["input"]["source_documents"]
+                .as_array()
+                .map(Vec::len)
+        })
+        .collect();
+    assert_eq!(sizes, vec![4, 3, 1]);
+    let fresh = Engine::new(Arc::new(Store::new(mock.config()).unwrap())).unwrap();
+    assert_eq!(fresh.distill_project("demo").await.unwrap(), 0);
+    let mut late = raw("demo", 9);
+    late.captured_at -= chrono::Duration::days(7);
+    store.ingest(&late).await.unwrap();
+    assert_eq!(fresh.distill_project("demo").await.unwrap(), 1);
+    assert_eq!(store.state("demo").await.unwrap().processed.len(), 9);
+}
+
+#[tokio::test]
+async fn publication_is_explicit_retry_safe_and_does_not_freeze_the_working_card() {
+    let mock = Mock::start().await;
+    let store = Arc::new(Store::new(mock.config()).unwrap());
+    let engine = Engine::new(store.clone()).unwrap();
+    store.ingest(&raw("demo", 0)).await.unwrap();
+    engine.distill_project("demo").await.unwrap();
+    engine.topic_project("demo", false).await.unwrap();
+    let before = store.cards("demo").await.unwrap().remove(0);
+    let id = &before.card.card_id;
+    assert!(store.publish("demo", id, 2).await.is_err());
+    assert!(store.publish("demo", "automatic-fact", 1).await.is_err());
+    assert_eq!(mock.count("memory_promote"), 0);
+    mock.db.lock().unwrap().fail_promotion = true;
+    assert!(store.publish("demo", id, 1).await.is_err());
+    assert_eq!(store.cards("demo").await.unwrap().len(), 1);
+    mock.db.lock().unwrap().fail_promotion = false;
+    let adds = mock.count("memory_add");
+    let fresh = Store::new(mock.config()).unwrap();
+    let published = fresh.publish("demo", id, 1).await.unwrap();
+    assert_eq!(fresh.publish("demo", id, 1).await.unwrap(), published);
+    assert_eq!(mock.count("memory_add"), adds);
+    assert_eq!(mock.count("memory_promote"), 2);
+    assert_ne!(before.memory_id, published);
+    let receipt = fresh
+        .recall("demo", "claude_code:demo", "transport", id)
+        .await
+        .unwrap();
+    assert_eq!(receipt["shared"], true);
+    assert_eq!(receipt["verified_sources"], 1);
+    mock.db
+        .lock()
+        .unwrap()
+        .decisions
+        .push_back("update_memory".into());
+    store.ingest(&raw("demo", 1)).await.unwrap();
+    engine.distill_project("demo").await.unwrap();
+    let after = store.cards("demo").await.unwrap().remove(0);
+    assert_eq!(after.memory_id, before.memory_id);
+    assert_eq!(after.card.rev, 2);
+    assert_eq!(
+        Card::decode(&fresh.promoted("demo").await.unwrap()[0].text)
+            .unwrap()
+            .rev,
+        1
+    );
+    assert!(
+        api::showcase::Snapshot::export(&store, "demo", "other")
+            .await
+            .is_err()
+    );
+    engine.topic_project("demo", false).await.unwrap();
+    let list = store.memories("demo").await.unwrap();
+    assert_eq!(
+        list.iter()
+            .filter(|m| m.text.starts_with(INDEX_MARKER))
+            .count(),
+        1
+    );
+    assert!(
+        api::showcase::Snapshot::export(&store, "demo", "other")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn mounted_snapshot_only_serves_reviewed_evidence_with_zero_upstream_calls() {
+    let mock = Mock::start().await;
+    let store = Arc::new(Store::new(mock.config()).unwrap());
+    let engine = Engine::new(store.clone()).unwrap();
+    let mut run = raw("demo", 15);
+    run.metadata = json!({"device":"private-device-marker"});
+    run.session_id = "private-session-marker".into();
+    let src = store.ingest(&run).await.unwrap();
+    engine.distill_project("demo").await.unwrap();
+    engine.topic_project("demo", false).await.unwrap();
+    let card = store.cards("demo").await.unwrap().remove(0);
+    store.publish("demo", &card.card.card_id, 1).await.unwrap();
+    let other = store.ingest(&raw("demo", 16)).await.unwrap();
+    let snap = api::showcase::Snapshot::export(&store, "demo", "claude_code:demo")
+        .await
+        .unwrap();
+    let json = serde_json::to_string(&snap).unwrap();
+    assert!(!json.contains("private-") && !json.contains(&other.run_id));
+    assert!(json.contains("shared_memory_id"));
+    let count = mock.db.lock().unwrap().calls.len();
+    let app = axum::Router::new().nest("/meko", api::showcase::router(snap));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/meko", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    for path in [
+        "ui",
+        "ui/",
+        "api/v1/projects",
+        "api/v1/projects/demo/tree",
+        &format!("api/v1/projects/demo/runs/{}", src.run_id),
+    ] {
+        let url = format!("{base}/{path}");
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+        assert_eq!(client.post(&url).send().await.unwrap().status(), 405);
+    }
+    for path in [
+        "api/v1/projects/unknown/tree",
+        &format!("api/v1/projects/demo/runs/{}", other.run_id),
+        "api/v1/prompt-runs",
+        "mcp",
+        "admin",
+    ] {
+        let url = format!("{base}/{path}");
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
+        assert_eq!(
+            client.post(&url).json(&run).send().await.unwrap().status(),
+            if path.starts_with("api/v1/projects/") {
+                405
+            } else {
+                404
+            }
+        );
+    }
+    assert_eq!(count, mock.db.lock().unwrap().calls.len());
+    task.abort();
+}
+
+#[tokio::test]
+async fn authenticated_collector_rejects_anonymous_ingestion_before_parsing() {
+    let mock = Mock::start().await;
+    let store = Arc::new(Store::new(mock.config()).unwrap());
+    let engine = Arc::new(Engine::new(store).unwrap());
+    let (url, task) = start_api(engine).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{url}/api/v1/prompt-runs"))
+        .json(&raw("demo", 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert!(mock.db.lock().unwrap().calls.is_empty());
+    task.abort();
 }

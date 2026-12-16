@@ -1,3 +1,4 @@
+pub mod showcase;
 use crate::{domain::PromptRun, service::Engine, web};
 use axum::{
     Json, Router,
@@ -72,6 +73,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         )
         .route("/", get(web::ui))
         .route("/ui", get(web::ui))
+        .route("/ui/", get(web::ui))
         .layer(DefaultBodyLimit::max(2_000_000))
         .with_state(engine)
 }
