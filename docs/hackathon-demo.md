@@ -13,7 +13,7 @@
 
 ## Live Stop and native recall
 
-1. Use a fresh, synthetic workspace with the [private collector](deployment.md) and [installed meko-bin hook](../README.md#hook-接入). Make sure the CLI and the next reader are in the same working tree. Confirm the project locally with `meko-bin context`. Keep the datapack identifier off camera.
+1. Use a fresh, synthetic workspace with the [private collector](deployment.md) and [installed meko-bin hook](../README.md#stop-hooks). Make sure the CLI and the next reader are in the same working tree. Confirm the project locally with `meko-bin context`. Keep the datapack identifier off camera.
 2. In Codex choose a unique, harmless label. Ask it to record a decision for an example queue with a visibility timeout of 73 seconds, four attempts and a dead-letter queue on the fifth. Let the response finish normally. Stop enqueues the turn and returns before HTTPS delivery. A local receipt records HTTP 200 after Meko accepts the raw message.
 3. Give the background workers time to create the card and topic. In another session or client ask “Use shrimp-meko-recall to recover the queue decision for my label, verify the original turn and cite the run ID.” Supply only the label as a retrieval hint. Show the answer and matching source IDs. Keep other project data and MCP headers hidden.
 4. Compare the public Harbor Checkout tree before and after capture. It has two topics and three reviewed source turns. Anonymous requests to the private project return 404. Ingestion without credentials returns 401. This stage uses a separate private workspace. No automatic publication to the website occurs.
